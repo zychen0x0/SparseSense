@@ -1,10 +1,8 @@
-# Camera-Only Planning-Free Baseline (EXP-00 / ABL-0) for Dual RTX 3090 (2x24GB)
+# Camera-Only Planning-Free Baseline (EXP-00 / ABL-0) on MMEngine for Dual RTX 3090
 _base_ = ["./sparsesense_r50_pointpillars_stage2_2x3090.py"]
 
-roi_size = (30, 60)
-num_sample = 20
-num_groups = 8
 embed_dims = 256
+num_groups = 8
 
 model = dict(
     use_lidar=False,
@@ -51,56 +49,37 @@ input_modality = dict(
     use_external=False,
 )
 
-class_names = [
-    "car",
-    "truck",
-    "construction_vehicle",
-    "bus",
-    "trailer",
-    "barrier",
-    "motorcycle",
-    "bicycle",
-    "pedestrian",
-    "traffic_cone",
-]
-map_class_names = ["ped_crossing", "divider", "boundary"]
 img_norm_cfg = dict(
     mean=[123.675, 116.28, 103.53], std=[58.395, 57.12, 57.375], to_rgb=True
 )
-file_client_args = dict(backend="disk")
 
-test_pipeline = [
+cam_test_pipeline = [
     dict(type="LoadMultiViewImageFromFiles", to_float32=True),
     dict(type="ResizeCropFlipImage"),
     dict(type="NormalizeMultiviewImage", **img_norm_cfg),
     dict(type="NuScenesSparse4DAdaptor"),
     dict(
-        type="Collect",
+        type="PackSparseSenseInputs",
         keys=["img", "timestamp", "projection_mat", "image_wh"],
-        meta_keys=["T_global", "T_global_inv", "timestamp"],
+        meta_keys=["T_global", "T_global_inv", "timestamp", "token", "sample_idx"],
     ),
 ]
 
-data_basic_config = dict(
-    type="NuScenes3DDataset",
-    data_root="data/nuscenes/",
-    classes=class_names,
-    map_classes=map_class_names,
-    modality=input_modality,
-    version="v1.0-trainval",
-    with_planning_gt=False,
-)
-data = dict(
-    train=dict(modality=input_modality),
-    val=dict(
+train_dataloader = dict(dataset=dict(modality=input_modality))
+val_dataloader = dict(
+    dataset=dict(
         modality=input_modality,
-        pipeline=test_pipeline,
+        pipeline=cam_test_pipeline,
         eval_config=dict(modality=input_modality),
-    ),
-    test=dict(
-        modality=input_modality,
-        pipeline=test_pipeline,
-        eval_config=dict(modality=input_modality),
-    ),
+    )
 )
+test_dataloader = val_dataloader
+val_evaluator = dict(
+    dataset_cfg=dict(
+        modality=input_modality,
+        pipeline=cam_test_pipeline,
+        eval_config=dict(modality=input_modality),
+    )
+)
+test_evaluator = val_evaluator
 load_from = None

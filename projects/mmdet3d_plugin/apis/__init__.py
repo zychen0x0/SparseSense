@@ -1,4 +1,4 @@
 from .train import custom_train_model
-from .mmdet_train import custom_train_detector
+from .test import custom_multi_gpu_test
 
-# from .test import custom_multi_gpu_test
+__all__ = ["custom_train_model", "custom_multi_gpu_test"]

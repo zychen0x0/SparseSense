@@ -1,9 +1,11 @@
 import numpy as np
 import mmcv
-from mmdet.datasets.builder import PIPELINES
+from mmengine.fileio import FileClient
+from mmengine.utils import check_file_exist
+from mmdet3d.registry import TRANSFORMS
 
 
-@PIPELINES.register_module()
+@TRANSFORMS.register_module(force=True)
 class LoadMultiViewImageFromFiles(object):
     """Load multi channel images from a list of separate channel files.
 
@@ -70,7 +72,7 @@ class LoadMultiViewImageFromFiles(object):
         return repr_str
 
 
-@PIPELINES.register_module()
+@TRANSFORMS.register_module(force=True)
 class LoadPointsFromFile(object):
     """Load Points From File.
 
@@ -131,12 +133,12 @@ class LoadPointsFromFile(object):
             np.ndarray: An array containing point clouds data.
         """
         if self.file_client is None:
-            self.file_client = mmcv.FileClient(**self.file_client_args)
+            self.file_client = FileClient(**self.file_client_args)
         try:
             pts_bytes = self.file_client.get(pts_filename)
             points = np.frombuffer(pts_bytes, dtype=np.float32)
         except ConnectionError:
-            mmcv.check_file_exist(pts_filename)
+            check_file_exist(pts_filename)
             if pts_filename.endswith(".npy"):
                 points = np.load(pts_filename)
             else:
@@ -188,7 +190,7 @@ class LoadPointsFromFile(object):
         return results
 
 
-@PIPELINES.register_module()
+@TRANSFORMS.register_module(force=True)
 class LoadPointsFromMultiSweeps(object):
     """Load and transform multi-sweep LiDAR point clouds to keyframe LiDAR frame.
 
@@ -228,12 +230,12 @@ class LoadPointsFromMultiSweeps(object):
 
     def _load_points(self, pts_filename):
         if self.file_client is None:
-            self.file_client = mmcv.FileClient(**self.file_client_args)
+            self.file_client = FileClient(**self.file_client_args)
         try:
             pts_bytes = self.file_client.get(pts_filename)
             points = np.frombuffer(pts_bytes, dtype=np.float32)
         except ConnectionError:
-            mmcv.check_file_exist(pts_filename)
+            check_file_exist(pts_filename)
             if pts_filename.endswith(".npy"):
                 points = np.load(pts_filename)
             else:

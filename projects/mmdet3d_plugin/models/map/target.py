@@ -3,15 +3,13 @@ import numpy as np
 import torch.nn.functional as F
 from scipy.optimize import linear_sum_assignment
 
-from mmdet.core.bbox.builder import (BBOX_SAMPLERS, BBOX_ASSIGNERS)
-from mmdet.core.bbox.match_costs import build_match_cost
-from mmdet.core import (build_assigner, build_sampler)
-from mmdet.core.bbox.assigners import (AssignResult, BaseAssigner)
+from mmdet.models.task_modules.assigners import AssignResult, BaseAssigner
+from mmdet3d.registry import TASK_UTILS
 
 from ..base_target import BaseTargetWithDenoising
 
 
-@BBOX_SAMPLERS.register_module()
+@TASK_UTILS.register_module()
 class SparsePoint3DTarget(BaseTargetWithDenoising):
     def __init__(
         self,
@@ -28,7 +26,7 @@ class SparsePoint3DTarget(BaseTargetWithDenoising):
         super(SparsePoint3DTarget, self).__init__(
             num_dn_groups, num_temp_dn_groups
         )
-        self.assigner = build_assigner(assigner)
+        self.assigner = TASK_UTILS.build(assigner)
         self.dn_noise_scale = dn_noise_scale
         self.max_dn_gt = max_dn_gt
         self.add_neg_dn = add_neg_dn
@@ -89,7 +87,7 @@ class SparsePoint3DTarget(BaseTargetWithDenoising):
         return line
 
 
-@BBOX_ASSIGNERS.register_module()
+@TASK_UTILS.register_module()
 class HungarianLinesAssigner(BaseAssigner):
     """
         Computes one-to-one matching between predictions and ground truth.
@@ -110,7 +108,7 @@ class HungarianLinesAssigner(BaseAssigner):
     """
 
     def __init__(self, cost=dict, **kwargs):
-        self.cost = build_match_cost(cost)
+        self.cost = TASK_UTILS.build(cost)
 
     def assign(self,
                preds: dict,

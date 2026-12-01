@@ -1,7 +1,8 @@
-from mmcv.utils.registry import Registry, build_from_cfg
+from mmdet3d.registry import DATA_SAMPLERS as SAMPLER
+from mmengine.registry import build_from_cfg
 
-SAMPLER = Registry("sampler")
+__all__ = ["SAMPLER", "build_sampler"]
 
 
-def build_sampler(cfg, default_args):
-    return build_from_cfg(cfg, SAMPLER, default_args)
+def build_sampler(cfg, default_args=None):
+    return build_from_cfg(cfg, SAMPLER, default_args=default_args)

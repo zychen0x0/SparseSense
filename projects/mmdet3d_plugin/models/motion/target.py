@@ -1,6 +1,6 @@
 import torch
 
-from mmdet.core.bbox.builder import BBOX_SAMPLERS
+from mmdet3d.registry import TASK_UTILS
 
 __all__ = ["MotionTarget", "PlanningTarget"]
 
@@ -36,7 +36,7 @@ def get_best_reg(
     return best_reg
 
 
-@BBOX_SAMPLERS.register_module()
+@TASK_UTILS.register_module()
 class MotionTarget():
     def __init__(
         self,
@@ -69,7 +69,7 @@ class MotionTarget():
         return cls_target, cls_weight, best_reg, reg_target, reg_weight, num_pos
 
 
-@BBOX_SAMPLERS.register_module()
+@TASK_UTILS.register_module()
 class PlanningTarget():
     def __init__(
         self,

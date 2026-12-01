@@ -7,20 +7,11 @@ import cv2
 import torch
 import torch.nn as nn
 
-from mmcv.utils import build_from_cfg
-from mmcv.cnn import Linear, bias_init_with_prob
-from mmcv.runner import BaseModule, force_fp32
-from mmcv.cnn.bricks.registry import (
-    ATTENTION,
-    PLUGIN_LAYERS,
-    POSITIONAL_ENCODING,
-    FEEDFORWARD_NETWORK,
-    NORM_LAYERS,
-)
-from mmdet.core import reduce_mean
-from mmdet.models import HEADS
-from mmdet.core.bbox.builder import BBOX_SAMPLERS, BBOX_CODERS
-from mmdet.models import build_loss
+from mmcv.cnn import Linear
+from mmengine.model import BaseModule, bias_init_with_prob
+from mmengine.registry import build_from_cfg
+from mmdet3d.registry import MODELS, TASK_UTILS
+from ...core.amp_utils import force_fp32, reduce_mean
 
 from projects.mmdet3d_plugin.datasets.utils import box3d_to_corners
 from projects.mmdet3d_plugin.core.box3d import *
@@ -30,7 +21,7 @@ from ..blocks import linear_relu_ln
 from ..instance_bank import topk
 
 
-@HEADS.register_module()
+@MODELS.register_module()
 class MotionPlanningHead(BaseModule):
     def __init__(
         self,
@@ -88,22 +79,22 @@ class MotionPlanningHead(BaseModule):
         if refine_cfg is not None and "use_planning" not in refine_cfg:
             refine_cfg["use_planning"] = self.use_planning
 
-        self.instance_queue = build(queue_cfg, PLUGIN_LAYERS)
-        self.motion_sampler = build(motion_sampler, BBOX_SAMPLERS)
-        self.motion_decoder = build(motion_decoder, BBOX_CODERS)
+        self.instance_queue = build(queue_cfg, MODELS)
+        self.motion_sampler = build(motion_sampler, TASK_UTILS)
+        self.motion_decoder = build(motion_decoder, TASK_UTILS)
         if self.use_planning:
-            self.planning_sampler = build(planning_sampler, BBOX_SAMPLERS)
-            self.planning_decoder = build(planning_decoder, BBOX_CODERS)
+            self.planning_sampler = build(planning_sampler, TASK_UTILS)
+            self.planning_decoder = build(planning_decoder, TASK_UTILS)
         else:
             self.planning_sampler = None
             self.planning_decoder = None
         self.op_config_map = {
-            "temp_gnn": [temp_graph_model, ATTENTION],
-            "gnn": [graph_model, ATTENTION],
-            "cross_gnn": [cross_graph_model, ATTENTION],
-            "norm": [norm_layer, NORM_LAYERS],
-            "ffn": [ffn, FEEDFORWARD_NETWORK],
-            "refine": [refine_cfg, PLUGIN_LAYERS],
+            "temp_gnn": [temp_graph_model, MODELS],
+            "gnn": [graph_model, MODELS],
+            "cross_gnn": [cross_graph_model, MODELS],
+            "norm": [norm_layer, MODELS],
+            "ffn": [ffn, MODELS],
+            "refine": [refine_cfg, MODELS],
         }
         self.layers = nn.ModuleList(
             [
@@ -124,12 +115,12 @@ class MotionPlanningHead(BaseModule):
             self.fc_before = nn.Identity()
             self.fc_after = nn.Identity()
 
-        self.motion_loss_cls = build_loss(motion_loss_cls)
-        self.motion_loss_reg = build_loss(motion_loss_reg)
+        self.motion_loss_cls = MODELS.build(motion_loss_cls)
+        self.motion_loss_reg = MODELS.build(motion_loss_reg)
         if self.use_planning:
-            self.plan_loss_cls = build_loss(plan_loss_cls)
-            self.plan_loss_reg = build_loss(plan_loss_reg)
-            self.plan_loss_status = build_loss(plan_loss_status)
+            self.plan_loss_cls = MODELS.build(plan_loss_cls)
+            self.plan_loss_reg = MODELS.build(plan_loss_reg)
+            self.plan_loss_status = MODELS.build(plan_loss_status)
         else:
             self.plan_loss_cls = None
             self.plan_loss_reg = None
@@ -568,5 +559,5 @@ class MotionPlanningHead(BaseModule):
         return motion_result, planning_result
 
 
-HEADS.register_module(name="SparseMotionHead", module=MotionPlanningHead)
+MODELS.register_module(name="SparseMotionHead", module=MotionPlanningHead)
 SparseMotionHead = MotionPlanningHead

@@ -1,7 +1,10 @@
 import torch
 from torch.autograd.function import Function, once_differentiable
 
-from . import deformable_aggregation_ext
+try:
+    from . import deformable_aggregation_ext
+except ImportError:
+    import deformable_aggregation_ext
 
 
 class DeformableAggregationFunction(Function):

@@ -1,17 +1,9 @@
+import copy
 from inspect import signature
-
 import torch
-
-from mmcv.runner import force_fp32, auto_fp16
-from mmcv.utils import build_from_cfg
-from mmcv.cnn.bricks.registry import PLUGIN_LAYERS
-from mmdet.models import (
-    DETECTORS,
-    BaseDetector,
-    build_backbone,
-    build_head,
-    build_neck,
-)
+from mmengine.model import BaseModel
+from mmdet3d.registry import MODELS
+from ..core.amp_utils import auto_fp16
 from .grid_mask import GridMask
 
 try:
@@ -24,9 +16,15 @@ except Exception:
 __all__ = ["SparseDrive", "SparseSense"]
 
 
-@DETECTORS.register_module()
-class SparseDrive(BaseDetector):
-    """Multimodal sparse instance perception and motion prediction detector."""
+def _build_model(cfg):
+    if cfg is None or isinstance(cfg, torch.nn.Module):
+        return cfg
+    return MODELS.build(cfg)
+
+
+@MODELS.register_module()
+class SparseDrive(BaseModel):
+    """MMEngine Multimodal Sparse Instance Perception & Motion Prediction Model."""
 
     def __init__(
         self,
@@ -43,36 +41,37 @@ class SparseDrive(BaseDetector):
         use_deformable_func=False,
         depth_branch=None,
         use_lidar=False,
+        data_preprocessor=None,
     ):
-        super(SparseDrive, self).__init__(init_cfg=init_cfg)
-        if pretrained is not None:
-            img_backbone = dict(img_backbone)
-            img_backbone["pretrained"] = pretrained
-        self.img_backbone = build_backbone(img_backbone)
-        if img_neck is not None:
-            self.img_neck = build_neck(img_neck)
-        else:
-            self.img_neck = None
+        if data_preprocessor is None:
+            data_preprocessor = dict(type="SparseSenseDataPreprocessor")
+        if isinstance(data_preprocessor, dict):
+            data_preprocessor = _build_model(data_preprocessor)
+        super().__init__(data_preprocessor=data_preprocessor, init_cfg=init_cfg)
+
+        img_backbone_cfg = copy.deepcopy(img_backbone)
+        if isinstance(img_backbone_cfg, dict):
+            legacy_ckpt = img_backbone_cfg.pop("pretrained", None)
+            ckpt = pretrained if pretrained is not None else legacy_ckpt
+            if ckpt is not None and "init_cfg" not in img_backbone_cfg:
+                img_backbone_cfg["init_cfg"] = dict(
+                    type="Pretrained", checkpoint=ckpt
+                )
+        self.img_backbone = _build_model(img_backbone_cfg)
+        self.img_neck = _build_model(img_neck)
 
         self.use_lidar = bool(use_lidar or pts_backbone is not None)
-        if pts_backbone is not None:
-            self.pts_backbone = build_backbone(pts_backbone)
-        else:
-            self.pts_backbone = None
-        if pts_neck is not None:
-            self.pts_neck = build_neck(pts_neck)
-        else:
-            self.pts_neck = None
+        self.pts_backbone = _build_model(pts_backbone)
+        self.pts_neck = _build_model(pts_neck)
 
-        self.head = build_head(head)
+        self.head = _build_model(head)
+        self.train_cfg = train_cfg
+        self.test_cfg = test_cfg
         self.use_grid_mask = use_grid_mask
         if use_deformable_func:
-            assert DAF_VALID, "deformable_aggregation needs to be set up."
+            assert DAF_VALID, "deformable_aggregation_ext is not available."
         self.use_deformable_func = use_deformable_func
-        if depth_branch is not None:
-            self.depth_branch = build_from_cfg(depth_branch, PLUGIN_LAYERS)
-        else:
-            self.depth_branch = None
+        self.depth_branch = _build_model(depth_branch)
         if use_grid_mask:
             self.grid_mask = GridMask(
                 True, True, rotate=1, offset=False, ratio=0.5, mode=1, prob=0.7
@@ -81,7 +80,7 @@ class SparseDrive(BaseDetector):
     @auto_fp16(apply_to=("img",), out_fp32=True)
     def extract_img_feat(self, img, return_depth=False, metas=None):
         bs = img.shape[0]
-        if img.dim() == 5:  # multi-view
+        if img.dim() == 5:
             num_cams = img.shape[1]
             img = img.flatten(end_dim=1)
         else:
@@ -94,6 +93,8 @@ class SparseDrive(BaseDetector):
             feature_maps = self.img_backbone(img)
         if self.img_neck is not None:
             feature_maps = list(self.img_neck(feature_maps))
+        else:
+            feature_maps = list(feature_maps)
         for i, feat in enumerate(feature_maps):
             feature_maps[i] = torch.reshape(
                 feat, (bs, num_cams) + feat.shape[1:]
@@ -132,12 +133,34 @@ class SparseDrive(BaseDetector):
             return img_out, pts_feats
         return img_out
 
-    @force_fp32(apply_to=("img",))
-    def forward(self, img, **data):
-        if self.training:
+    def forward(self, img, mode=None, **data):
+        if mode is None:
+            mode = "loss" if self.training else "predict"
+        if mode == "loss":
             return self.forward_train(img, **data)
-        else:
+        if mode == "predict":
             return self.forward_test(img, **data)
+        if mode == "tensor":
+            feature_maps, pts_feats = self.extract_feat(
+                img, return_depth=False, metas=data, return_pts=True
+            )
+            return self.head(feature_maps, data, pts_feats=pts_feats)
+        raise ValueError(f"Unsupported forward mode: {mode}")
+
+    def train_step(self, data, optim_wrapper):
+        with optim_wrapper.optim_context(self):
+            batch = self.data_preprocessor(data, True)
+            losses = self.forward(mode="loss", **batch)
+        parsed_losses, log_vars = self.parse_losses(losses)
+        optim_wrapper.update_params(parsed_losses)
+        return log_vars
+
+    def val_step(self, data):
+        batch = self.data_preprocessor(data, False)
+        return self.forward(mode="predict", **batch)
+
+    def test_step(self, data):
+        return self.val_step(data)
 
     def forward_train(self, img, **data):
         feature_maps, depths, pts_feats = self.extract_feat(
@@ -154,8 +177,7 @@ class SparseDrive(BaseDetector):
     def forward_test(self, img, **data):
         if isinstance(img, list):
             return self.aug_test(img, **data)
-        else:
-            return self.simple_test(img, **data)
+        return self.simple_test(img, **data)
 
     def simple_test(self, img, **data):
         feature_maps, pts_feats = self.extract_feat(
@@ -163,16 +185,25 @@ class SparseDrive(BaseDetector):
         )
         model_outs = self.head(feature_maps, data, pts_feats=pts_feats)
         results = self.head.post_process(model_outs, data)
-        output = [{"img_bbox": result} for result in results]
-        return output
+        metas = data.get("img_metas", [{}] * len(results))
+        outputs = []
+        for i, result in enumerate(results):
+            meta = metas[i] if i < len(metas) else {}
+            outputs.append(
+                {
+                    "img_bbox": result,
+                    "sample_idx": meta.get("sample_idx"),
+                    "token": meta.get("token"),
+                }
+            )
+        return outputs
 
     def aug_test(self, img, **data):
-        # fake test time augmentation
-        for key in data.keys():
+        for key in list(data.keys()):
             if isinstance(data[key], list):
                 data[key] = data[key][0]
         return self.simple_test(img[0], **data)
 
 
-DETECTORS.register_module(name="SparseSense", module=SparseDrive)
+MODELS.register_module(name="SparseSense", module=SparseDrive, force=True)
 SparseSense = SparseDrive

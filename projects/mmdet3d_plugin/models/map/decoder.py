@@ -2,10 +2,10 @@ from typing import Optional, List
 
 import torch
 
-from mmdet.core.bbox.builder import BBOX_CODERS
+from mmdet3d.registry import TASK_UTILS
 
 
-@BBOX_CODERS.register_module()
+@TASK_UTILS.register_module()
 class SparsePoint3DDecoder(object):
     def __init__(
         self,

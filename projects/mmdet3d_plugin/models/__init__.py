@@ -1,3 +1,4 @@
+from .data_preprocessor import SparseSenseDataPreprocessor
 from .sparsedrive import SparseDrive, SparseSense
 from .sparsedrive_head import SparseDriveHead, SparseSenseHead
 from .blocks import (
@@ -46,3 +47,5 @@ __all__ = [
     "SparseBox3DKeyPointsGenerator",
     "SparseBox3DEncoder",
 ]
+
+from .attention import MultiheadFlashAttention

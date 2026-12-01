@@ -1,14 +1,16 @@
-# SparseSense Stage 2 (Det + Track + Map + Motion, Planning-Free) for Dual RTX 3090 (2x24GB)
+# SparseSense Stage 2 (Det + Track + Map + Motion, Planning-Free) on MMEngine
 _base_ = ["./sparsesense_r50_pointpillars_stage1_2x3090.py"]
 
 version = "trainval"
 length = {"trainval": 28130, "mini": 323}
 num_gpus = 2
 batch_size = 2
-cumulative_iters = 4
+accumulative_counts = 4
 num_iters_per_epoch = int(length[version] // (num_gpus * batch_size))
 num_epochs = 16
+max_iters = num_iters_per_epoch * num_epochs
 checkpoint_epoch_interval = 4
+val_interval = num_iters_per_epoch * checkpoint_epoch_interval
 
 embed_dims = 256
 num_groups = 8
@@ -17,10 +19,6 @@ fut_ts = 12
 fut_mode = 6
 queue_length = 4
 decouple_attn_motion = True
-
-checkpoint_config = dict(
-    interval=num_iters_per_epoch * checkpoint_epoch_interval
-)
 
 task_config = dict(
     with_det=True,
@@ -49,16 +47,7 @@ model = dict(
                 use_planning=False,
             ),
             operation_order=(
-                [
-                    "temp_gnn",
-                    "gnn",
-                    "norm",
-                    "cross_gnn",
-                    "norm",
-                    "ffn",
-                    "norm",
-                ]
-                * 3
+                ["temp_gnn", "gnn", "norm", "cross_gnn", "norm", "ffn", "norm"] * 3
                 + ["refine"]
             ),
             temp_graph_model=dict(
@@ -103,13 +92,13 @@ model = dict(
             ),
             motion_sampler=dict(type="MotionTarget"),
             motion_loss_cls=dict(
-                type="FocalLoss",
+                type="mmdet.FocalLoss",
                 use_sigmoid=True,
                 gamma=2.0,
                 alpha=0.25,
                 loss_weight=0.2,
             ),
-            motion_loss_reg=dict(type="L1Loss", loss_weight=0.2),
+            motion_loss_reg=dict(type="mmdet.L1Loss", loss_weight=0.2),
             motion_decoder=dict(type="SparseBox3DMotionDecoder"),
             num_det=50,
             num_map=32,
@@ -117,21 +106,54 @@ model = dict(
     )
 )
 
-optimizer = dict(
-    type="AdamW",
-    lr=1.5e-4,
-    weight_decay=0.001,
+optim_wrapper = dict(
+    type="AmpOptimWrapper",
+    loss_scale="dynamic",
+    accumulative_counts=accumulative_counts,
+    optimizer=dict(
+        type="AdamW",
+        lr=1.5e-4,
+        weight_decay=0.001,
+    ),
     paramwise_cfg=dict(
         custom_keys={
             "img_backbone": dict(lr_mult=0.1),
             "pts_backbone": dict(lr_mult=0.5),
         }
     ),
+    clip_grad=dict(max_norm=25, norm_type=2),
 )
 
-runner = dict(
-    type="IterBasedRunner",
-    max_iters=num_iters_per_epoch * num_epochs,
+warmup_iters = 1000
+param_scheduler = [
+    dict(
+        type="LinearLR",
+        start_factor=1.0 / 3,
+        by_epoch=False,
+        begin=0,
+        end=warmup_iters,
+    ),
+    dict(
+        type="CosineAnnealingLR",
+        eta_min_ratio=1e-3,
+        by_epoch=False,
+        begin=warmup_iters,
+        end=max_iters,
+    ),
+]
+
+train_cfg = dict(
+    type="IterBasedTrainLoop",
+    max_iters=max_iters,
+    val_interval=val_interval,
+)
+default_hooks = dict(
+    checkpoint=dict(
+        type="CheckpointHook",
+        by_epoch=False,
+        interval=val_interval,
+        max_keep_ckpts=3,
+    )
 )
 
 eval_mode = dict(
@@ -143,9 +165,7 @@ eval_mode = dict(
     tracking_threshold=0.2,
     motion_threshhold=0.2,
 )
-evaluation = dict(
-    interval=num_iters_per_epoch * checkpoint_epoch_interval,
-    eval_mode=eval_mode,
-)
+val_evaluator = dict(eval_mode=eval_mode)
+test_evaluator = dict(eval_mode=eval_mode)
 
 load_from = "work_dirs/sparsesense_r50_pointpillars_stage1_2x3090/latest.pth"

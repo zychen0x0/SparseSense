@@ -16,17 +16,17 @@ from nuscenes.utils.data_classes import Box as NuScenesBox
 from nuscenes.eval.detection.config import config_factory as det_configs
 from nuscenes.eval.common.config import config_factory as track_configs
 
-import mmcv
-from mmcv.utils import print_log
-from mmdet.datasets import DATASETS
-from mmdet.datasets.pipelines import Compose
+import mmengine
+from mmengine.logging import print_log
+from mmengine.dataset import Compose
+from mmdet3d.registry import DATASETS
 from .utils import (
     draw_lidar_bbox3d_on_img,
     draw_lidar_bbox3d_on_bev,
 )
 
 
-@DATASETS.register_module()
+@DATASETS.register_module(force=True)
 class NuScenes3DDataset(Dataset):
     DefaultAttribute = {
         "car": "vehicle.parked",
@@ -280,7 +280,7 @@ class NuScenes3DDataset(Dataset):
         return cat_ids
 
     def load_annotations(self, ann_file):
-        data = mmcv.load(ann_file, file_format="pkl")
+        data = mmengine.load(ann_file)
         data_infos = list(sorted(data["infos"], key=lambda e: e["timestamp"]))
         data_infos = data_infos[:: self.load_interval]
         self.metadata = data["metadata"]
@@ -301,6 +301,7 @@ class NuScenes3DDataset(Dataset):
         info = self.data_infos[index]
         input_dict = dict(
             token=info["token"],
+            sample_idx=index,
             map_location=info["map_location"],
             pts_filename=info["lidar_path"],
             sweeps=info["sweeps"],
@@ -391,7 +392,7 @@ class NuScenes3DDataset(Dataset):
             gt_names=gt_names_3d,
         )
         if "instance_inds" in info:
-            instance_inds = np.array(info["instance_inds"], dtype=np.int)[mask]
+            instance_inds = np.array(info["instance_inds"], dtype=np.int64)[mask]
             anns_results["instance_inds"] = instance_inds
             
         if 'gt_agent_fut_trajs' in info:
@@ -441,7 +442,7 @@ class NuScenes3DDataset(Dataset):
         mapped_class_names = self.CLASSES
 
         print("Start to convert detection format...")
-        for sample_id, det in enumerate(mmcv.track_iter_progress(results)):
+        for sample_id, det in enumerate(mmengine.track_iter_progress(results)):
             annos = []
             boxes = output_to_nusc_box(
                 det, threshold=self.tracking_threshold if tracking else None
@@ -514,10 +515,10 @@ class NuScenes3DDataset(Dataset):
             "results": nusc_annos,
         }
 
-        mmcv.mkdir_or_exist(jsonfile_prefix)
+        mmengine.mkdir_or_exist(jsonfile_prefix)
         res_path = osp.join(jsonfile_prefix, "results_nusc.json")
         print("Results writes to", res_path)
-        mmcv.dump(nusc_submissions, res_path)
+        mmengine.dump(nusc_submissions, res_path)
         return res_path
 
     def _evaluate_single(
@@ -547,7 +548,7 @@ class NuScenes3DDataset(Dataset):
             nusc_eval.main(render_curves=False)
 
             # record metrics
-            metrics = mmcv.load(osp.join(output_dir, "metrics_summary.json"))
+            metrics = mmengine.load(osp.join(output_dir, "metrics_summary.json"))
             detail = dict()
             metric_prefix = f"{result_name}_NuScenes"
             for name in self.CLASSES:
@@ -582,7 +583,7 @@ class NuScenes3DDataset(Dataset):
             metrics = nusc_eval.main()
 
             # record metrics
-            metrics = mmcv.load(osp.join(output_dir, "metrics_summary.json"))
+            metrics = mmengine.load(osp.join(output_dir, "metrics_summary.json"))
             print(metrics)
             detail = dict()
             metric_prefix = f"{result_name}_NuScenes"
@@ -675,7 +676,7 @@ class NuScenes3DDataset(Dataset):
         out_path = osp.join(prefix, 'submission_vector.json')
         print(f'saving submissions results to {out_path}')
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
-        mmcv.dump(submissions, out_path)
+        mmengine.dump(submissions, out_path)
         return out_path
 
     def format_motion_results(self, results, jsonfile_prefix=None, tracking=False, thresh=None):
@@ -683,7 +684,7 @@ class NuScenes3DDataset(Dataset):
         mapped_class_names = self.CLASSES
 
         print("Start to convert detection format...")
-        for sample_id, det in enumerate(mmcv.track_iter_progress(results)):
+        for sample_id, det in enumerate(mmengine.track_iter_progress(results)):
             annos = []
             boxes = output_to_nusc_box(
                 det['img_bbox'], threshold=None
@@ -830,9 +831,12 @@ class NuScenes3DDataset(Dataset):
         pipeline=None,
     ):
         res_path = "results.pkl" if "trainval" in self.version else "results_mini.pkl"
+        work_dir = self.work_dir or "./work_dirs/eval_tmp"
+        mmengine.mkdir_or_exist(work_dir)
+        self.work_dir = work_dir
         res_path = osp.join(self.work_dir, res_path)
         print('All Results write to', res_path)
-        mmcv.dump(results, res_path)
+        mmengine.dump(results, res_path)
 
         results_dict = dict()
         if eval_mode['with_det']:
@@ -940,7 +944,7 @@ class NuScenes3DDataset(Dataset):
             imgs = []
 
             raw_imgs = data_info["img"]
-            lidar2img = data_info["img_metas"].data["lidar2img"]
+            lidar2img = data_info["img_metas"]["lidar2img"]
             pred_bboxes_3d = result["boxes_3d"][
                 result["scores_3d"] > self.vis_score_threshold
             ]

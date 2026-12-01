@@ -10,9 +10,10 @@ import numpy as np
 from numpy.typing import NDArray
 from shapely.geometry import LineString
 
-import mmcv
-from mmcv import Config
-from mmdet.datasets import build_dataset, build_dataloader
+import mmengine
+from mmengine.config import Config
+from mmengine.logging import print_log
+from ...builder import build_dataset, build_dataloader
 
 from .AP import instance_match, average_precision
 
@@ -42,10 +43,10 @@ class VectorEvaluate(object):
     def gts(self) -> Dict[str, Dict[int, List[NDArray]]]:
         print('collecting gts...')
         gts = {}
-        pbar = mmcv.ProgressBar(len(self.dataloader))
+        pbar = mmengine.ProgressBar(len(self.dataloader))
         for data in self.dataloader:
-            token = deepcopy(data['img_metas'].data[0][0]['token'])
-            gt = deepcopy(data['vectors'].data[0][0])
+            token = deepcopy(data['img_metas'][0]['token'])
+            gt = deepcopy(data['vectors'][0])
             gts[token] = gt
             pbar.update()
             del data # avoid dataloader memory crash
@@ -158,7 +159,7 @@ class VectorEvaluate(object):
         Returns:
             new_result_dict (Dict): evaluation results. AP by categories.
         '''
-        results = mmcv.load(result_path)
+        results = mmengine.load(result_path)
         results = results['results']
         
         # re-group samples and gt by label
@@ -200,7 +201,7 @@ class VectorEvaluate(object):
             pool = Pool(self.n_workers)
         
         sum_mAP = 0
-        pbar = mmcv.ProgressBar(len(self.id2cat))
+        pbar = mmengine.ProgressBar(len(self.id2cat))
         for label in self.id2cat.keys():
             samples = samples_by_cls[label] # List[(pred_lines, scores, gts)]
             result_dict[self.id2cat[label]] = {
@@ -261,7 +262,6 @@ class VectorEvaluate(object):
                 round(result_dict[self.id2cat[label]]['AP'], 4),
             ])
         
-        from mmcv.utils import print_log
         print_log('\n'+str(table), logger=logger)
         mAP_normal = 0
         for label in self.id2cat.keys():

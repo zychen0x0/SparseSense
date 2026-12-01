@@ -5,26 +5,17 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from mmcv.cnn.bricks.registry import (
-    ATTENTION,
-    PLUGIN_LAYERS,
-    POSITIONAL_ENCODING,
-    FEEDFORWARD_NETWORK,
-    NORM_LAYERS,
-)
-from mmcv.runner import BaseModule, force_fp32
-from mmcv.utils import build_from_cfg
-from mmdet.core.bbox.builder import BBOX_SAMPLERS
-from mmdet.core.bbox.builder import BBOX_CODERS
-from mmdet.models import HEADS, LOSSES
-from mmdet.core import reduce_mean
+from mmengine.model import BaseModule
+from mmengine.registry import build_from_cfg
+from mmdet3d.registry import MODELS, TASK_UTILS
+from ...core.amp_utils import force_fp32, reduce_mean
 
 from ..blocks import DeformableFeatureAggregation as DFG
 
 __all__ = ["Sparse4DHead"]
 
 
-@HEADS.register_module()
+@MODELS.register_module()
 class Sparse4DHead(BaseModule):
     def __init__(
         self,
@@ -93,19 +84,19 @@ class Sparse4DHead(BaseModule):
                 return None
             return build_from_cfg(cfg, registry)
 
-        self.instance_bank = build(instance_bank, PLUGIN_LAYERS)
-        self.anchor_encoder = build(anchor_encoder, POSITIONAL_ENCODING)
-        self.sampler = build(sampler, BBOX_SAMPLERS)
-        self.decoder = build(decoder, BBOX_CODERS)
-        self.loss_cls = build(loss_cls, LOSSES)
-        self.loss_reg = build(loss_reg, LOSSES)
+        self.instance_bank = build(instance_bank, MODELS)
+        self.anchor_encoder = build(anchor_encoder, MODELS)
+        self.sampler = build(sampler, TASK_UTILS)
+        self.decoder = build(decoder, TASK_UTILS)
+        self.loss_cls = build(loss_cls, MODELS)
+        self.loss_reg = build(loss_reg, MODELS)
         self.op_config_map = {
-            "temp_gnn": [temp_graph_model, ATTENTION],
-            "gnn": [graph_model, ATTENTION],
-            "norm": [norm_layer, NORM_LAYERS],
-            "ffn": [ffn, FEEDFORWARD_NETWORK],
-            "deformable": [deformable_model, ATTENTION],
-            "refine": [refine_layer, PLUGIN_LAYERS],
+            "temp_gnn": [temp_graph_model, MODELS],
+            "gnn": [graph_model, MODELS],
+            "norm": [norm_layer, MODELS],
+            "ffn": [ffn, MODELS],
+            "deformable": [deformable_model, MODELS],
+            "refine": [refine_layer, MODELS],
         }
         self.layers = nn.ModuleList(
             [

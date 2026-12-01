@@ -2,7 +2,7 @@ from typing import List, Sequence, Tuple
 
 import torch
 import torch.nn as nn
-from mmcv.runner import BaseModule
+from mmengine.model import BaseModule
 
 
 class GroundGeometryPrior(BaseModule):

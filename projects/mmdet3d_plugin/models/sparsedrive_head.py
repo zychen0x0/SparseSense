@@ -3,11 +3,11 @@ from typing import List, Union
 
 import torch
 
-from mmcv.runner import BaseModule
-from mmdet.models import HEADS, build_head
+from mmengine.model import BaseModule
+from mmdet3d.registry import MODELS
 
 
-@HEADS.register_module()
+@MODELS.register_module()
 class SparseDriveHead(BaseModule):
     """Unified multi-task sparse head for 3D det/track, online mapping, and motion.
 
@@ -43,10 +43,10 @@ class SparseDriveHead(BaseModule):
 
         if self.with_det:
             assert det_head is not None
-            self.det_head = build_head(det_head)
+            self.det_head = MODELS.build(det_head)
         if self.with_map:
             assert map_head is not None
-            self.map_head = build_head(map_head)
+            self.map_head = MODELS.build(map_head)
         if self.with_motion:
             motion_cfg = motion_head if motion_head is not None else motion_plan_head
             assert motion_cfg is not None, (
@@ -55,7 +55,7 @@ class SparseDriveHead(BaseModule):
             motion_cfg = copy.deepcopy(motion_cfg)
             if "use_planning" not in motion_cfg:
                 motion_cfg["use_planning"] = self.use_planning
-            self.motion_plan_head = build_head(motion_cfg)
+            self.motion_plan_head = MODELS.build(motion_cfg)
 
     def init_weights(self):
         if self.with_det:
@@ -159,5 +159,5 @@ class SparseDriveHead(BaseModule):
         return results
 
 
-HEADS.register_module(name="SparseSenseHead", module=SparseDriveHead)
+MODELS.register_module(name="SparseSenseHead", module=SparseDriveHead)
 SparseSenseHead = SparseDriveHead

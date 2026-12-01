@@ -2,7 +2,7 @@ from typing import Optional
 
 import torch
 
-from mmdet.core.bbox.builder import BBOX_CODERS
+from mmdet3d.registry import TASK_UTILS
 
 from projects.mmdet3d_plugin.core.box3d import *
 
@@ -20,7 +20,7 @@ def decode_box(box):
     return box
 
 
-@BBOX_CODERS.register_module()
+@TASK_UTILS.register_module()
 class SparseBox3DDecoder(object):
     def __init__(
         self,

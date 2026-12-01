@@ -1,69 +1,51 @@
-# https://github.com/Divadi/SOLOFusion/blob/main/mmdet3d/datasets/samplers/infinite_group_each_sample_in_batch_sampler.py
-import itertools
 import copy
-
+import itertools
 import numpy as np
 import torch
 import torch.distributed as dist
-from mmcv.runner import get_dist_info
 from torch.utils.data.sampler import Sampler
+from mmengine.dist import get_dist_info
+from mmdet3d.registry import DATA_SAMPLERS
 
 
-# https://github.com/open-mmlab/mmdetection/blob/3b72b12fe9b14de906d1363982b9fba05e7d47c1/mmdet/core/utils/dist_utils.py#L157
-def sync_random_seed(seed=None, device="cuda"):
-    """Make sure different ranks share the same seed.
-    All workers must call this function, otherwise it will deadlock.
-    This method is generally used in `DistributedSampler`,
-    because the seed should be identical across all processes
-    in the distributed group.
-    In distributed sampling, different ranks should sample non-overlapped
-    data in the dataset. Therefore, this function is used to make sure that
-    each rank shuffles the data indices in the same order based
-    on the same seed. Then different ranks could use different indices
-    to select non-overlapped data from the same data list.
-    Args:
-        seed (int, Optional): The seed. Default to None.
-        device (str): The device where the seed will be put on.
-            Default to 'cuda'.
-    Returns:
-        int: Seed to be used.
-    """
+def sync_random_seed(seed=None, device=None):
     if seed is None:
-        seed = np.random.randint(2**31)
+        seed = int(np.random.randint(2**31))
     assert isinstance(seed, int)
-
     rank, world_size = get_dist_info()
-
     if world_size == 1:
         return seed
-
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
     if rank == 0:
         random_num = torch.tensor(seed, dtype=torch.int32, device=device)
     else:
         random_num = torch.tensor(0, dtype=torch.int32, device=device)
     dist.broadcast(random_num, src=0)
-    return random_num.item()
+    return int(random_num.item())
 
 
+@DATA_SAMPLERS.register_module(force=True)
 class GroupInBatchSampler(Sampler):
-    """
-    Pardon this horrendous name. Basically, we want every sample to be from its own group.
-    If batch size is 4 and # of GPUs is 8, each sample of these 32 should be operating on
-    its own group.
-
-    Shuffling is only done for group order, not done within groups.
-    """
+    """Infinite sequence-aware batch sampler compatible with MMEngine Runner.build_dataloader."""
 
     def __init__(
         self,
-        dataset,
+        dataset=None,
         batch_size=1,
         world_size=None,
         rank=None,
         seed=0,
-        skip_prob=0.,
-        sequence_flip_prob=0.,
+        skip_prob=0.0,
+        sequence_flip_prob=0.0,
+        sampler=None,
     ):
+        if dataset is None and sampler is not None:
+            dataset = sampler.dataset
+            if seed is None or seed == 0:
+                seed = getattr(sampler, "seed", 0) or 0
+        assert dataset is not None, "GroupInBatchSampler requires `dataset` or `sampler`."
+
         _rank, _world_size = get_dist_info()
         if world_size is None:
             world_size = _world_size
@@ -77,7 +59,6 @@ class GroupInBatchSampler(Sampler):
         self.seed = sync_random_seed(seed)
 
         self.size = len(self.dataset)
-
         assert hasattr(self.dataset, "flag")
         self.flag = self.dataset.flag
         self.group_sizes = np.bincount(self.flag)
@@ -85,14 +66,10 @@ class GroupInBatchSampler(Sampler):
         self.global_batch_size = batch_size * world_size
         assert self.groups_num >= self.global_batch_size
 
-        # Now, for efficiency, make a dict group_idx: List[dataset sample_idxs]
         self.group_idx_to_sample_idxs = {
             group_idx: np.where(self.flag == group_idx)[0].tolist()
             for group_idx in range(self.groups_num)
         }
-
-        # Get a generator per sample idx. Considering samples over all
-        # GPUs, each sample position has its own generator
         self.group_indices_per_global_sample_idx = [
             self._group_indices_per_global_sample_idx(
                 self.rank * self.batch_size + local_sample_idx
@@ -100,11 +77,11 @@ class GroupInBatchSampler(Sampler):
             for local_sample_idx in range(self.batch_size)
         ]
 
-        # Keep track of a buffer of dataset sample idxs for each local sample idx
         self.buffer_per_local_sample = [[] for _ in range(self.batch_size)]
         self.aug_per_local_sample = [None for _ in range(self.batch_size)]
         self.skip_prob = skip_prob
         self.sequence_flip_prob = sequence_flip_prob
+        self.epoch = 0
 
     def _infinite_group_indices(self):
         g = torch.Generator()
@@ -129,50 +106,38 @@ class GroupInBatchSampler(Sampler):
                     and len(self.buffer_per_local_sample[local_sample_idx]) > 1
                 )
                 if len(self.buffer_per_local_sample[local_sample_idx]) == 0:
-                    # Finished current group, refill with next group
-                    # skip = False
                     new_group_idx = next(
-                        self.group_indices_per_global_sample_idx[
-                            local_sample_idx
-                        ]
+                        self.group_indices_per_global_sample_idx[local_sample_idx]
                     )
-                    self.buffer_per_local_sample[
-                        local_sample_idx
-                    ] = copy.deepcopy(
+                    self.buffer_per_local_sample[local_sample_idx] = copy.deepcopy(
                         self.group_idx_to_sample_idxs[new_group_idx]
                     )
                     if np.random.uniform() < self.sequence_flip_prob:
-                        self.buffer_per_local_sample[
-                            local_sample_idx
-                        ] = self.buffer_per_local_sample[local_sample_idx][
-                            ::-1
-                        ]
+                        self.buffer_per_local_sample[local_sample_idx] = (
+                            self.buffer_per_local_sample[local_sample_idx][::-1]
+                        )
                     if self.dataset.keep_consistent_seq_aug:
-                        self.aug_per_local_sample[
-                            local_sample_idx
-                        ] = self.dataset.get_augmentation()
+                        self.aug_per_local_sample[local_sample_idx] = (
+                            self.dataset.get_augmentation()
+                        )
 
                 if not self.dataset.keep_consistent_seq_aug:
-                    self.aug_per_local_sample[
-                        local_sample_idx
-                    ] = self.dataset.get_augmentation()
+                    self.aug_per_local_sample[local_sample_idx] = (
+                        self.dataset.get_augmentation()
+                    )
 
                 if skip:
                     self.buffer_per_local_sample[local_sample_idx].pop(0)
                 curr_batch.append(
                     dict(
-                        idx=self.buffer_per_local_sample[local_sample_idx].pop(
-                            0
-                        ),
+                        idx=self.buffer_per_local_sample[local_sample_idx].pop(0),
                         aug_config=self.aug_per_local_sample[local_sample_idx],
                     )
                 )
-
             yield curr_batch
 
     def __len__(self):
-        """Length of base dataset."""
-        return self.size
+        return max(1, self.size // max(1, self.global_batch_size))
 
     def set_epoch(self, epoch):
         self.epoch = epoch

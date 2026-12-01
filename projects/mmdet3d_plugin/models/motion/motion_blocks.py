@@ -2,19 +2,15 @@ import torch
 import torch.nn as nn
 import numpy as np
 
-from mmcv.cnn import Linear, Scale, bias_init_with_prob
-from mmcv.runner.base_module import Sequential, BaseModule
-from mmcv.cnn import xavier_init
-from mmcv.cnn.bricks.registry import (
-    ATTENTION,
-    PLUGIN_LAYERS,
-)
+from mmcv.cnn import Linear, Scale
+from mmengine.model import BaseModule, Sequential, bias_init_with_prob, xavier_init
+from mmdet3d.registry import MODELS
 
 from projects.mmdet3d_plugin.core.box3d import *
 from ..blocks import linear_relu_ln
 
 
-@PLUGIN_LAYERS.register_module()
+@MODELS.register_module()
 class MotionPlanningRefinementModule(BaseModule):
     def __init__(
         self,
@@ -96,7 +92,7 @@ class MotionPlanningRefinementModule(BaseModule):
         return motion_cls, motion_reg, plan_cls, plan_reg, planning_status
 
 
-@ATTENTION.register_module()
+@MODELS.register_module()
 class AgentMapSpatialCrossAttention(BaseModule):
     """Agent-to-Map cross-attention with explicit pairwise geometric & heading bias.
 

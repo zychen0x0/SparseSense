@@ -1,37 +1,31 @@
-# SparseSense Stage 1 (Det + Track + Map, Planning-Free) for Dual RTX 3090 (2x24GB)
-# ================ base config ===================
+# SparseSense Stage 1 (Det + Track + Map, Planning-Free) on OpenMMLab 2.0 / MMEngine
+# Target hardware: Dual RTX 3090 (2 x 24GB), FP16 AMP + with_cp=True + accumulative_counts=4
+default_scope = "mmdet3d"
+custom_imports = dict(
+    imports=["projects.mmdet3d_plugin"],
+    allow_failed_imports=False,
+)
+
 version = "trainval"
 nusc_version = "v1.0-trainval" if version == "trainval" else "v1.0-mini"
 length = {"trainval": 28130, "mini": 323}
 
-plugin = True
-plugin_dir = "projects/mmdet3d_plugin/"
-dist_params = dict(backend="nccl")
-log_level = "INFO"
-work_dir = None
-
 num_gpus = 2
-batch_size = 2  # per-GPU batch size for 24GB RTX 3090 safety
-cumulative_iters = 4  # effective global batch size = 2 * 2 * 4 = 16
+batch_size = 2  # per-GPU micro-batch size for 24GB RTX 3090 safety
+accumulative_counts = 4  # effective global batch size = 2 * 2 * 4 = 16
 num_iters_per_epoch = int(length[version] // (num_gpus * batch_size))
 num_epochs = 24
+max_iters = num_iters_per_epoch * num_epochs
 checkpoint_epoch_interval = 4
+val_interval = num_iters_per_epoch * checkpoint_epoch_interval
 
-checkpoint_config = dict(
-    interval=num_iters_per_epoch * checkpoint_epoch_interval
-)
-log_config = dict(
-    interval=50,
-    hooks=[
-        dict(type="TextLoggerHook", by_epoch=False),
-        dict(type="TensorboardLoggerHook"),
-    ],
-)
-load_from = None
-resume_from = None
-workflow = [("train", 1)]
-fp16 = dict(loss_scale="dynamic")
 input_shape = (704, 256)
+
+# DDP wrapper: temporal history & modality gating can skip branches on initial frames
+model_wrapper_cfg = dict(
+    type="MMDistributedDataParallel",
+    find_unused_parameters=True,
+)
 
 # ================== model ========================
 class_names = [
@@ -67,7 +61,7 @@ num_groups = 8
 num_decoder = 6
 num_single_frame_decoder = 1
 num_single_frame_decoder_map = 1
-use_deformable_func = True  # requires projects/mmdet3d_plugin/ops compiled CUDA op
+use_deformable_func = True  # precompiled deformable_aggregation_ext in container
 strides = [4, 8, 16, 32]
 num_levels = len(strides)
 num_pts_levels = 3
@@ -88,11 +82,12 @@ task_config = dict(
 
 model = dict(
     type="SparseSense",
+    data_preprocessor=dict(type="SparseSenseDataPreprocessor"),
     use_grid_mask=True,
     use_deformable_func=use_deformable_func,
     use_lidar=True,
     img_backbone=dict(
-        type="ResNet",
+        type="mmdet.ResNet",
         depth=50,
         num_stages=4,
         frozen_stages=-1,
@@ -101,10 +96,10 @@ model = dict(
         with_cp=True,
         out_indices=(0, 1, 2, 3),
         norm_cfg=dict(type="BN", requires_grad=True),
-        pretrained="ckpt/resnet50-19c8e357.pth",
+        init_cfg=dict(type="Pretrained", checkpoint="ckpt/resnet50-19c8e357.pth"),
     ),
     img_neck=dict(
-        type="FPN",
+        type="mmdet.FPN",
         num_outs=num_levels,
         start_level=0,
         out_channels=embed_dims,
@@ -160,24 +155,9 @@ model = dict(
             ),
             num_single_frame_decoder=num_single_frame_decoder,
             operation_order=(
-                [
-                    "gnn",
-                    "norm",
-                    "deformable",
-                    "ffn",
-                    "norm",
-                    "refine",
-                ]
+                ["gnn", "norm", "deformable", "ffn", "norm", "refine"]
                 * num_single_frame_decoder
-                + [
-                    "temp_gnn",
-                    "gnn",
-                    "norm",
-                    "deformable",
-                    "ffn",
-                    "norm",
-                    "refine",
-                ]
+                + ["temp_gnn", "gnn", "norm", "deformable", "ffn", "norm", "refine"]
                 * (num_decoder - num_single_frame_decoder)
             )[2:],
             temp_graph_model=dict(
@@ -256,21 +236,12 @@ model = dict(
                 reg_weights=[2.0] * 3 + [0.5] * 3 + [0.0] * 4,
                 cls_wise_reg_weights={
                     class_names.index("traffic_cone"): [
-                        2.0,
-                        2.0,
-                        2.0,
-                        1.0,
-                        1.0,
-                        1.0,
-                        0.0,
-                        0.0,
-                        1.0,
-                        1.0,
+                        2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0
                     ],
                 },
             ),
             loss_cls=dict(
-                type="FocalLoss",
+                type="mmdet.FocalLoss",
                 use_sigmoid=True,
                 gamma=2.0,
                 alpha=0.25,
@@ -278,9 +249,9 @@ model = dict(
             ),
             loss_reg=dict(
                 type="SparseBox3DLoss",
-                loss_box=dict(type="L1Loss", loss_weight=0.25),
-                loss_centerness=dict(type="CrossEntropyLoss", use_sigmoid=True),
-                loss_yawness=dict(type="GaussianFocalLoss"),
+                loss_box=dict(type="mmdet.L1Loss", loss_weight=0.25),
+                loss_centerness=dict(type="mmdet.CrossEntropyLoss", use_sigmoid=True),
+                loss_yawness=dict(type="mmdet.GaussianFocalLoss"),
                 cls_allow_reverse=[class_names.index("barrier")],
             ),
             decoder=dict(type="SparseBox3DDecoder"),
@@ -307,24 +278,9 @@ model = dict(
             ),
             num_single_frame_decoder=num_single_frame_decoder_map,
             operation_order=(
-                [
-                    "gnn",
-                    "norm",
-                    "deformable",
-                    "ffn",
-                    "norm",
-                    "refine",
-                ]
+                ["gnn", "norm", "deformable", "ffn", "norm", "refine"]
                 * num_single_frame_decoder_map
-                + [
-                    "temp_gnn",
-                    "gnn",
-                    "norm",
-                    "deformable",
-                    "ffn",
-                    "norm",
-                    "refine",
-                ]
+                + ["temp_gnn", "gnn", "norm", "deformable", "ffn", "norm", "refine"]
                 * (num_decoder - num_single_frame_decoder_map)
             )[:],
             temp_graph_model=dict(
@@ -391,7 +347,7 @@ model = dict(
                     type="HungarianLinesAssigner",
                     cost=dict(
                         type="MapQueriesCost",
-                        cls_cost=dict(type="FocalLossCost", weight=1.0),
+                        cls_cost=dict(type="mmdet.FocalLossCost", weight=1.0),
                         reg_cost=dict(
                             type="LinesL1Cost", weight=10.0, beta=0.01, permute=True
                         ),
@@ -402,7 +358,7 @@ model = dict(
                 roi_size=roi_size,
             ),
             loss_cls=dict(
-                type="FocalLoss",
+                type="mmdet.FocalLoss",
                 use_sigmoid=True,
                 gamma=2.0,
                 alpha=0.25,
@@ -482,7 +438,7 @@ train_pipeline = [
     ),
     dict(type="NuScenesSparse4DAdaptor"),
     dict(
-        type="Collect",
+        type="PackSparseSenseInputs",
         keys=[
             "img",
             "points",
@@ -498,7 +454,7 @@ train_pipeline = [
             "gt_agent_fut_trajs",
             "gt_agent_fut_masks",
         ],
-        meta_keys=["T_global", "T_global_inv", "timestamp", "instance_id"],
+        meta_keys=["T_global", "T_global_inv", "timestamp", "instance_id", "token", "sample_idx"],
     ),
 ]
 test_pipeline = [
@@ -524,15 +480,9 @@ test_pipeline = [
     dict(type="NormalizeMultiviewImage", **img_norm_cfg),
     dict(type="NuScenesSparse4DAdaptor"),
     dict(
-        type="Collect",
-        keys=[
-            "img",
-            "points",
-            "timestamp",
-            "projection_mat",
-            "image_wh",
-        ],
-        meta_keys=["T_global", "T_global_inv", "timestamp"],
+        type="PackSparseSenseInputs",
+        keys=["img", "points", "timestamp", "projection_mat", "image_wh"],
+        meta_keys=["T_global", "T_global_inv", "timestamp", "token", "sample_idx"],
     ),
 ]
 eval_pipeline = [
@@ -548,7 +498,7 @@ eval_pipeline = [
         normalize=False,
     ),
     dict(
-        type="Collect",
+        type="PackSparseSenseInputs",
         keys=[
             "vectors",
             "gt_bboxes_3d",
@@ -556,7 +506,7 @@ eval_pipeline = [
             "gt_agent_fut_trajs",
             "gt_agent_fut_masks",
         ],
-        meta_keys=["token", "timestamp"],
+        meta_keys=["token", "timestamp", "sample_idx"],
     ),
 ]
 
@@ -594,10 +544,23 @@ data_aug_conf = {
     "rot3d_range": [0, 0],
 }
 
-data = dict(
-    samples_per_gpu=batch_size,
-    workers_per_gpu=4,
-    train=dict(
+val_dataset_cfg = dict(
+    **data_basic_config,
+    ann_file=anno_root + "nuscenes_infos_val.pkl",
+    pipeline=test_pipeline,
+    data_aug_conf=data_aug_conf,
+    test_mode=True,
+    eval_config=eval_config,
+)
+
+train_dataloader = dict(
+    batch_size=batch_size,
+    num_workers=4,
+    persistent_workers=True,
+    sampler=dict(type="DefaultSampler", shuffle=False),
+    batch_sampler=dict(type="GroupInBatchSampler"),
+    collate_fn=dict(type="sparsesense_collate"),
+    dataset=dict(
         **data_basic_config,
         ann_file=anno_root + "nuscenes_infos_train.pkl",
         pipeline=train_pipeline,
@@ -607,53 +570,62 @@ data = dict(
         sequences_split_num=2,
         keep_consistent_seq_aug=True,
     ),
-    val=dict(
-        **data_basic_config,
-        ann_file=anno_root + "nuscenes_infos_val.pkl",
-        pipeline=test_pipeline,
-        data_aug_conf=data_aug_conf,
-        test_mode=True,
-        eval_config=eval_config,
-    ),
-    test=dict(
-        **data_basic_config,
-        ann_file=anno_root + "nuscenes_infos_val.pkl",
-        pipeline=test_pipeline,
-        data_aug_conf=data_aug_conf,
-        test_mode=True,
-        eval_config=eval_config,
-    ),
 )
+val_dataloader = dict(
+    batch_size=1,
+    num_workers=4,
+    persistent_workers=True,
+    sampler=dict(type="SequenceDistributedSampler", shuffle=False, round_up=True),
+    collate_fn=dict(type="sparsesense_collate"),
+    dataset=val_dataset_cfg,
+)
+test_dataloader = val_dataloader
 
-# ================== training ========================
-optimizer = dict(
-    type="AdamW",
-    lr=2e-4,  # scaled for effective BS=16 on 2x3090
-    weight_decay=0.001,
+# ================== training & AMP schedule ========================
+optim_wrapper = dict(
+    type="AmpOptimWrapper",
+    loss_scale="dynamic",
+    accumulative_counts=accumulative_counts,
+    optimizer=dict(
+        type="AdamW",
+        lr=2e-4,  # scaled for effective global BS=16 on 2x3090
+        weight_decay=0.001,
+    ),
     paramwise_cfg=dict(
         custom_keys={
             "img_backbone": dict(lr_mult=0.5),
         }
     ),
-)
-optimizer_config = dict(
-    type="GradientCumulativeFp16OptimizerHook",
-    cumulative_iters=cumulative_iters,
-    grad_clip=dict(max_norm=25, norm_type=2),
-)
-lr_config = dict(
-    policy="CosineAnnealing",
-    warmup="linear",
-    warmup_iters=2000,
-    warmup_ratio=1.0 / 3,
-    min_lr_ratio=1e-3,
-)
-runner = dict(
-    type="IterBasedRunner",
-    max_iters=num_iters_per_epoch * num_epochs,
+    clip_grad=dict(max_norm=25, norm_type=2),
 )
 
-# ================== eval ========================
+warmup_iters = 2000
+param_scheduler = [
+    dict(
+        type="LinearLR",
+        start_factor=1.0 / 3,
+        by_epoch=False,
+        begin=0,
+        end=warmup_iters,
+    ),
+    dict(
+        type="CosineAnnealingLR",
+        eta_min_ratio=1e-3,
+        by_epoch=False,
+        begin=warmup_iters,
+        end=max_iters,
+    ),
+]
+
+train_cfg = dict(
+    type="IterBasedTrainLoop",
+    max_iters=max_iters,
+    val_interval=val_interval,
+)
+val_cfg = dict(type="ValLoop")
+test_cfg = dict(type="TestLoop")
+
+# ================== eval & runtime hooks ========================
 eval_mode = dict(
     with_det=True,
     with_tracking=True,
@@ -663,7 +635,36 @@ eval_mode = dict(
     tracking_threshold=0.2,
     motion_threshhold=0.2,
 )
-evaluation = dict(
-    interval=num_iters_per_epoch * checkpoint_epoch_interval,
+val_evaluator = dict(
+    type="NuScenesSparseSenseMetric",
     eval_mode=eval_mode,
+    dataset_cfg=val_dataset_cfg,
 )
+test_evaluator = val_evaluator
+
+default_hooks = dict(
+    timer=dict(type="IterTimerHook"),
+    logger=dict(type="LoggerHook", interval=50, log_metric_by_epoch=False),
+    param_scheduler=dict(type="ParamSchedulerHook"),
+    checkpoint=dict(
+        type="CheckpointHook",
+        by_epoch=False,
+        interval=val_interval,
+        max_keep_ckpts=3,
+    ),
+    sampler_seed=dict(type="DistSamplerSeedHook"),
+)
+
+vis_backends = [
+    dict(type="LocalVisBackend"),
+    dict(type="TensorboardVisBackend"),
+]
+visualizer = dict(
+    type="Visualizer",
+    vis_backends=vis_backends,
+    name="visualizer",
+)
+log_processor = dict(window_size=50, by_epoch=False)
+log_level = "INFO"
+load_from = None
+resume = False

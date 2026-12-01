@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint as cp
-from mmcv.runner import BaseModule
+from mmengine.model import BaseModule
 
 
 class _ConvBlock(nn.Module):

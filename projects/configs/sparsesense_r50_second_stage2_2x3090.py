@@ -1,4 +1,4 @@
-# SparseSense Stage 2 (SECOND / SparseVoxelNet LiDAR Encoder) for Dual RTX 3090 (2x24GB)
+# SparseSense Stage 2 (SECOND / SparseVoxelNet LiDAR Encoder) on MMEngine
 _base_ = ["./sparsesense_r50_pointpillars_stage2_2x3090.py"]
 
 point_cloud_range = [-57.6, -57.6, -5.0, 57.6, 57.6, 3.0]

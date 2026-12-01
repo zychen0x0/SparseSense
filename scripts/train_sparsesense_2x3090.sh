@@ -1,21 +1,18 @@
 #!/usr/bin/env bash
-# Dual RTX 3090 launcher for SparseSense (Stage 1 / Stage 2 / Mini Debug)
 set -euo pipefail
 
-STAGE=${1:-mini}
+CONFIG=${1:-projects/configs/sparsesense_r50_pointpillars_stage1_2x3090.py}
+GPUS=${GPUS:-2}
+PORT=${PORT:-29510}
+EXTRA_ARGS=${@:2}
 
-case "${STAGE}" in
-  mini)
-    bash ./tools/dist_train.sh projects/configs/sparsesense_mini_debug_2x3090.py 2 --deterministic
-    ;;
-  stage1)
-    bash ./tools/dist_train.sh projects/configs/sparsesense_r50_pointpillars_stage1_2x3090.py 2 --deterministic
-    ;;
-  stage2)
-    bash ./tools/dist_train.sh projects/configs/sparsesense_r50_pointpillars_stage2_2x3090.py 2 --deterministic
-    ;;
-  *)
-    echo "Usage: bash scripts/train_sparsesense_2x3090.sh [mini|stage1|stage2]"
+echo "[Safety Check] Inspecting GPU memory & active processes before launch..."
+nvidia-smi --query-gpu=index,name,memory.used,memory.total,utilization.gpu --format=csv
+if nvidia-smi | grep -qi "laneloom"; then
+    echo "[ABORT] Detected active LaneLoom process on GPU! Refusing to start training." >&2
     exit 1
-    ;;
-esac
+fi
+
+PYTHONPATH="$(dirname $0)/..":$PYTHONPATH \
+torchrun --nproc_per_node=${GPUS} --master_port=${PORT} \
+    tools/train.py "${CONFIG}" --launcher pytorch ${EXTRA_ARGS}

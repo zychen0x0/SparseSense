@@ -3,13 +3,14 @@ from typing import Dict, List, Optional, Sequence, Union
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from mmcv.cnn import Linear, constant_init, xavier_init
-from mmcv.cnn.bricks.registry import ATTENTION
+from mmcv.cnn import Linear
+from mmengine.model import constant_init, xavier_init
+from mmdet3d.registry import MODELS
 
 from .blocks import DeformableFeatureAggregation
 
 
-@ATTENTION.register_module()
+@MODELS.register_module()
 class CrossModalSparseAggregation(DeformableFeatureAggregation):
     """Dual-branch cross-modal sparse sampling and adaptive gated fusion module.
 

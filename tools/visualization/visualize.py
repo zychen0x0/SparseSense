@@ -7,9 +7,10 @@ import cv2
 import numpy as np
 from PIL import Image
 
-import mmcv
-from mmcv import Config
-from mmdet.datasets import build_dataset
+import mmengine
+from mmengine.config import Config
+import projects.mmdet3d_plugin  # noqa: F401
+from projects.mmdet3d_plugin.datasets import build_dataset
 
 from tools.visualization.bev_render import BEVRender
 from tools.visualization.cam_render import CamRender
@@ -38,8 +39,9 @@ class Visualizer:
         os.makedirs(self.combine_dir, exist_ok=True)
         
         cfg = Config.fromfile(args.config)
-        self.dataset = build_dataset(cfg.data.val)
-        self.results = mmcv.load(args.result_path)
+        val_ds_cfg = cfg.val_dataloader.dataset if 'val_dataloader' in cfg else cfg.data.val
+        self.dataset = build_dataset(val_ds_cfg)
+        self.results = mmengine.load(args.result_path)
         self.bev_render = BEVRender(plot_choices, self.out_dir)
         self.cam_render = CamRender(plot_choices, self.out_dir)
 

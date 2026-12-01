@@ -4,11 +4,10 @@ import numpy as np
 from shapely.geometry import LineString
 from numpy.typing import NDArray
 
-from mmcv.parallel import DataContainer as DC
-from mmdet.datasets.builder import PIPELINES
+from mmdet3d.registry import TRANSFORMS
 
 
-@PIPELINES.register_module(force=True)
+@TRANSFORMS.register_module(force=True)
 class VectorizeMap(object):
     """Generate vectoized map and put into `semantic_mask` key.
     Concretely, shapely geometry objects are converted into sample points (ndarray).
@@ -192,7 +191,7 @@ class VectorizeMap(object):
             input_dict['gt_map_labels'] = np.array(gt_map_labels, dtype=np.int64)
             input_dict['gt_map_pts'] = np.array(gt_map_pts, dtype=np.float32).reshape(-1, 2 * (self.sample_num - 1), self.sample_num, self.coords_dim)
         else:
-            input_dict['vectors'] = DC(vectors, stack=False, cpu_only=True)
+            input_dict['vectors'] = vectors
         
         return input_dict
 

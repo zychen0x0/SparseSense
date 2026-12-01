@@ -1,12 +1,12 @@
 import torch
 import torch.nn as nn
 
-from mmcv.utils import build_from_cfg
-from mmdet.models.builder import LOSSES
+from mmengine.registry import build_from_cfg
+from mmdet3d.registry import MODELS
 from mmdet.models.losses import l1_loss, smooth_l1_loss
 
 
-@LOSSES.register_module()
+@MODELS.register_module()
 class LinesL1Loss(nn.Module):
 
     def __init__(self, reduction='mean', loss_weight=1.0, beta=0.5):
@@ -62,7 +62,7 @@ class LinesL1Loss(nn.Module):
         return loss*self.loss_weight
 
 
-@LOSSES.register_module()
+@MODELS.register_module()
 class SparseLineLoss(nn.Module):
     def __init__(
         self,
@@ -80,7 +80,7 @@ class SparseLineLoss(nn.Module):
                 return None
             return build_from_cfg(cfg, registry)
 
-        self.loss_line = build(loss_line, LOSSES)
+        self.loss_line = build(loss_line, MODELS)
         self.num_sample = num_sample
         self.roi_size = roi_size
         self.dir_loss_weight = float(dir_loss_weight)

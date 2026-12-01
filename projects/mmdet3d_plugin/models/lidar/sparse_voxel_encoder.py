@@ -2,8 +2,8 @@ from typing import Dict, List, Sequence, Union
 
 import torch
 import torch.nn as nn
-from mmcv.runner import BaseModule
-from mmdet.models import BACKBONES
+from mmengine.model import BaseModule
+from mmdet3d.registry import MODELS
 
 from .bev_backbone import LightweightBEVBackbone
 from .ground_prior import GroundGeometryPrior
@@ -17,7 +17,7 @@ except ImportError:
     HAS_SPCONV = False
 
 
-@BACKBONES.register_module()
+@MODELS.register_module()
 class LidarSparseVoxelEncoder(BaseModule):
     """SECOND/VoxelNet-style lightweight 3D sparse voxel encoder with spconv.
 

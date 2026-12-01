@@ -4,14 +4,13 @@ from torch import nn
 import torch.nn.functional as F
 import numpy as np
 
-from mmcv.utils import build_from_cfg
-from mmcv.cnn.bricks.registry import PLUGIN_LAYERS
+from mmdet3d.registry import MODELS
 
 from projects.mmdet3d_plugin.ops import feature_maps_format
 from projects.mmdet3d_plugin.core.box3d import *
 
 
-@PLUGIN_LAYERS.register_module()
+@MODELS.register_module()
 class InstanceQueue(nn.Module):
     def __init__(
         self,

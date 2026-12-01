@@ -3,14 +3,14 @@ from typing import Optional
 import numpy as np
 import torch
 
-from mmdet.core.bbox.builder import BBOX_CODERS
+from mmdet3d.registry import TASK_UTILS
 
 from projects.mmdet3d_plugin.core.box3d import *
 from projects.mmdet3d_plugin.models.detection3d.decoder import *
 from projects.mmdet3d_plugin.datasets.utils import box3d_to_corners
 
 
-@BBOX_CODERS.register_module()
+@TASK_UTILS.register_module()
 class SparseBox3DMotionDecoder(SparseBox3DDecoder):
     def __init__(self, *args, **kwargs):
         super(SparseBox3DMotionDecoder, self).__init__(*args, **kwargs)
@@ -108,7 +108,7 @@ class SparseBox3DMotionDecoder(SparseBox3DDecoder):
         return output
 
 
-@BBOX_CODERS.register_module()
+@TASK_UTILS.register_module()
 class HierarchicalPlanningDecoder(object):
     def __init__(
         self,
