@@ -169,6 +169,7 @@ class Sparse4DHead(BaseModule):
         self,
         feature_maps: Union[torch.Tensor, List],
         metas: dict,
+        pts_feats=None,
     ):
         if isinstance(feature_maps, torch.Tensor):
             feature_maps = [feature_maps]
@@ -200,7 +201,9 @@ class Sparse4DHead(BaseModule):
         if self.training and hasattr(self.sampler, "get_dn_anchors"):
             if self.gt_id_key in metas["img_metas"][0]:
                 gt_instance_id = [
-                    torch.from_numpy(x[self.gt_id_key]).cuda()
+                    torch.from_numpy(x[self.gt_id_key]).to(
+                        device=feature_maps[0].device
+                    )
                     for x in metas["img_metas"]
                 ]
             else:
@@ -291,6 +294,7 @@ class Sparse4DHead(BaseModule):
                     anchor_embed,
                     feature_maps,
                     metas,
+                    pts_feats=pts_feats,
                 )
             elif op == "refine":
                 anchor, cls, qt = self.layers[i](

@@ -1,11 +1,19 @@
-from .sparsedrive import SparseDrive
-from .sparsedrive_head import SparseDriveHead
+from .sparsedrive import SparseDrive, SparseSense
+from .sparsedrive_head import SparseDriveHead, SparseSenseHead
 from .blocks import (
     DeformableFeatureAggregation,
     DenseDepthNet,
     AsymmetricFFN,
 )
+from .cross_modal import CrossModalSparseAggregation
 from .instance_bank import InstanceBank
+from .lidar import (
+    GroundGeometryPrior,
+    LightweightBEVBackbone,
+    DynamicPillarVFE,
+    LidarPillarEncoder,
+    LidarSparseVoxelEncoder,
+)
 from .detection3d import (
     SparseBox3DDecoder,
     SparseBox3DTarget,
@@ -19,11 +27,19 @@ from .motion import *
 
 __all__ = [
     "SparseDrive",
+    "SparseSense",
     "SparseDriveHead",
+    "SparseSenseHead",
     "DeformableFeatureAggregation",
+    "CrossModalSparseAggregation",
     "DenseDepthNet",
     "AsymmetricFFN",
     "InstanceBank",
+    "GroundGeometryPrior",
+    "LightweightBEVBackbone",
+    "DynamicPillarVFE",
+    "LidarPillarEncoder",
+    "LidarSparseVoxelEncoder",
     "SparseBox3DDecoder",
     "SparseBox3DTarget",
     "SparseBox3DRefinementModule",

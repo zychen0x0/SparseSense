@@ -109,6 +109,12 @@ class BBoxRotation(object):
             results["gt_bboxes_3d"] = self.box_rotate(
                 results["gt_bboxes_3d"], angle
             )
+        if "points" in results and angle != 0:
+            rot_mat_T = np.array(
+                [[rot_cos, rot_sin, 0], [-rot_sin, rot_cos, 0], [0, 0, 1]],
+                dtype=results["points"].dtype,
+            )
+            results["points"][:, :3] = results["points"][:, :3] @ rot_mat_T
         return results
 
     @staticmethod

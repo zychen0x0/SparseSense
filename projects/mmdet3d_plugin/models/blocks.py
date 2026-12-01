@@ -107,17 +107,15 @@ class DeformableFeatureAggregation(BaseModule):
         constant_init(self.weights_fc, val=0.0, bias=0.0)
         xavier_init(self.output_proj, distribution="uniform", bias=0.0)
 
-    def forward(
+    def _sample_image_features(
         self,
         instance_feature: torch.Tensor,
-        anchor: torch.Tensor,
         anchor_embed: torch.Tensor,
+        key_points: torch.Tensor,
         feature_maps: List[torch.Tensor],
         metas: dict,
-        **kwargs: dict,
-    ):
+    ) -> torch.Tensor:
         bs, num_anchor = instance_feature.shape[:2]
-        key_points = self.kps_generator(anchor, instance_feature)
         weights = self._get_weights(instance_feature, anchor_embed, metas)
 
         if self.use_deformable_func:
@@ -154,6 +152,21 @@ class DeformableFeatureAggregation(BaseModule):
             )
             features = self.multi_view_level_fusion(features, weights)
             features = features.sum(dim=2)  # fuse multi-point features
+        return features
+
+    def forward(
+        self,
+        instance_feature: torch.Tensor,
+        anchor: torch.Tensor,
+        anchor_embed: torch.Tensor,
+        feature_maps: List[torch.Tensor],
+        metas: dict,
+        **kwargs: dict,
+    ):
+        key_points = self.kps_generator(anchor, instance_feature)
+        features = self._sample_image_features(
+            instance_feature, anchor_embed, key_points, feature_maps, metas
+        )
         output = self.proj_drop(self.output_proj(features))
         if self.residual_mode == "add":
             output = output + instance_feature

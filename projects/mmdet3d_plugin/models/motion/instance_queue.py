@@ -19,25 +19,31 @@ class InstanceQueue(nn.Module):
         queue_length=0,
         tracking_threshold=0,
         feature_map_scale=None,
+        use_planning=True,
     ):
         super(InstanceQueue, self).__init__()
         self.embed_dims = embed_dims
         self.queue_length = queue_length
         self.tracking_threshold = tracking_threshold
+        self.use_planning = use_planning
 
-        kernel_size = tuple([int(x / 2) for x in feature_map_scale])
-        self.ego_feature_encoder = nn.Sequential(
-            nn.Conv2d(embed_dims, embed_dims, 3, stride=1, padding=1, bias=False),
-            nn.BatchNorm2d(embed_dims),
-            nn.Conv2d(embed_dims, embed_dims, 3, stride=2, padding=1, bias=False),
-            nn.BatchNorm2d(embed_dims),
-            nn.ReLU(),
-            nn.AvgPool2d(kernel_size),
-        )
-        self.ego_anchor = nn.Parameter(
-            torch.tensor([[0, 0.5, -1.84 + 1.56/2, np.log(4.08), np.log(1.73), np.log(1.56), 1, 0, 0, 0, 0],], dtype=torch.float32),
-            requires_grad=False,
-        )
+        if self.use_planning:
+            kernel_size = tuple([int(x / 2) for x in feature_map_scale])
+            self.ego_feature_encoder = nn.Sequential(
+                nn.Conv2d(embed_dims, embed_dims, 3, stride=1, padding=1, bias=False),
+                nn.BatchNorm2d(embed_dims),
+                nn.Conv2d(embed_dims, embed_dims, 3, stride=2, padding=1, bias=False),
+                nn.BatchNorm2d(embed_dims),
+                nn.ReLU(),
+                nn.AvgPool2d(kernel_size),
+            )
+            self.ego_anchor = nn.Parameter(
+                torch.tensor([[0, 0.5, -1.84 + 1.56/2, np.log(4.08), np.log(1.73), np.log(1.56), 1, 0, 0, 0, 0],], dtype=torch.float32),
+                requires_grad=False,
+            )
+        else:
+            self.ego_feature_encoder = None
+            self.ego_anchor = None
 
         self.reset()
 
@@ -83,30 +89,33 @@ class InstanceQueue(nn.Module):
                         [T_temp2cur],
                     )[0]
                     self.anchor_queue[i] = temp_anchor
-                for i in range(len(self.ego_anchor_queue)):
-                    temp_anchor = self.ego_anchor_queue[i]
-                    temp_anchor = anchor_handler.anchor_projection(
-                        temp_anchor,
-                        [T_temp2cur],
-                    )[0]
-                    self.ego_anchor_queue[i] = temp_anchor
+                if self.use_planning:
+                    for i in range(len(self.ego_anchor_queue)):
+                        temp_anchor = self.ego_anchor_queue[i]
+                        temp_anchor = anchor_handler.anchor_projection(
+                            temp_anchor,
+                            [T_temp2cur],
+                        )[0]
+                        self.ego_anchor_queue[i] = temp_anchor
         else:
             self.reset()
 
         self.prepare_motion(det_output, mask)
-        ego_feature, ego_anchor = self.prepare_planning(feature_maps, mask, batch_size)
-
-        # temporal 
         temp_instance_feature = torch.stack(self.instance_feature_queue, dim=2)
         temp_anchor = torch.stack(self.anchor_queue, dim=2)
-        temp_ego_feature = torch.stack(self.ego_feature_queue, dim=2)
-        temp_ego_anchor = torch.stack(self.ego_anchor_queue, dim=2)
 
-        period = torch.cat([self.period, self.ego_period], dim=1)
-        temp_instance_feature = torch.cat([temp_instance_feature, temp_ego_feature], dim=1)
-        temp_anchor = torch.cat([temp_anchor, temp_ego_anchor], dim=1)
+        if self.use_planning:
+            ego_feature, ego_anchor = self.prepare_planning(feature_maps, mask, batch_size)
+            temp_ego_feature = torch.stack(self.ego_feature_queue, dim=2)
+            temp_ego_anchor = torch.stack(self.ego_anchor_queue, dim=2)
+            period = torch.cat([self.period, self.ego_period], dim=1)
+            temp_instance_feature = torch.cat([temp_instance_feature, temp_ego_feature], dim=1)
+            temp_anchor = torch.cat([temp_anchor, temp_ego_anchor], dim=1)
+        else:
+            ego_feature, ego_anchor = None, None
+            period = self.period
+
         num_agent = temp_anchor.shape[1]
-        
         temp_mask = torch.arange(len(self.anchor_queue), 0, -1, device=temp_anchor.device)
         temp_mask = temp_mask[None, None].repeat((batch_size, num_agent, 1))
         temp_mask = torch.gt(temp_mask, period[..., None])
@@ -209,5 +218,7 @@ class InstanceQueue(nn.Module):
         self.prev_instance_id = instance_id
 
     def cache_planning(self, ego_feature, ego_status):
+        if not self.use_planning:
+            return
         self.prev_ego_status = ego_status.detach()
         self.ego_feature_queue[-1] = ego_feature.detach()

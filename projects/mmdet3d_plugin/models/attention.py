@@ -3,6 +3,7 @@ import math
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.nn.functional import linear
 from torch.nn.init import xavier_uniform_, constant_
 
@@ -13,15 +14,29 @@ from mmcv.cnn.bricks.drop import build_dropout
 from mmcv.cnn.bricks.registry import ATTENTION
 import torch.utils.checkpoint as cp
 
+try:
+    from einops import rearrange
+    HAS_EINOPS = True
+except ImportError:
+    HAS_EINOPS = False
 
-from einops import rearrange
 try:
     from flash_attn.flash_attn_interface import flash_attn_unpadded_kvpacked_func
-    print('Use flash_attn_unpadded_kvpacked_func')
-except:
-    from flash_attn.flash_attn_interface import  flash_attn_varlen_kvpacked_func as flash_attn_unpadded_kvpacked_func
-    print('Use flash_attn_varlen_kvpacked_func')
-from flash_attn.bert_padding import unpad_input, pad_input, index_first_axis
+    HAS_FLASH_ATTN = True
+except ImportError:
+    try:
+        from flash_attn.flash_attn_interface import (
+            flash_attn_varlen_kvpacked_func as flash_attn_unpadded_kvpacked_func,
+        )
+        HAS_FLASH_ATTN = True
+    except ImportError:
+        flash_attn_unpadded_kvpacked_func = None
+        HAS_FLASH_ATTN = False
+
+if HAS_FLASH_ATTN:
+    from flash_attn.bert_padding import unpad_input, pad_input, index_first_axis
+else:
+    unpad_input = pad_input = index_first_axis = None
 
 
 def _in_projection_packed(q, k, v, w, b = None):
@@ -113,13 +128,19 @@ class FlashMHA(nn.Module):
         assert self.embed_dim % num_heads == 0, "self.kdim must be divisible by num_heads"
         self.head_dim = self.embed_dim // num_heads
         assert self.head_dim % 8 == 0 and self.head_dim <= 128, "Only support head_dim <= 128 and divisible by 8"
+        self.attention_dropout = attention_dropout
 
         self.in_proj_weight = nn.Parameter(torch.empty((3 * embed_dim, embed_dim)))
         if bias:
             self.in_proj_bias = nn.Parameter(torch.empty(3 * embed_dim))
         else:
             self.register_parameter('in_proj_bias', None)
-        self.inner_attn = FlashAttention(attention_dropout=attention_dropout, **factory_kwargs)
+        if HAS_FLASH_ATTN and HAS_EINOPS:
+            self.inner_attn = FlashAttention(
+                attention_dropout=attention_dropout, **factory_kwargs
+            )
+        else:
+            self.inner_attn = None
         self.out_proj = nn.Linear(embed_dim, embed_dim, bias=bias)
         self._reset_parameters()
 
@@ -128,18 +149,55 @@ class FlashMHA(nn.Module):
         if self.in_proj_bias is not None:
             constant_(self.in_proj_bias, 0.)
             constant_(self.out_proj.bias, 0.)
-        
-    def forward(self, q, k, v, key_padding_mask=None):
+
+    def _pytorch_attn(self, q, k, v, attn_mask=None, key_padding_mask=None):
+        bs, sq, _ = q.shape
+        sk = k.shape[1]
+        q_h = q.view(bs, sq, self.num_heads, self.head_dim).transpose(1, 2)
+        k_h = k.view(bs, sk, self.num_heads, self.head_dim).transpose(1, 2)
+        v_h = v.view(bs, sk, self.num_heads, self.head_dim).transpose(1, 2)
+        scale = 1.0 / math.sqrt(self.head_dim)
+        scores = torch.matmul(q_h.float(), k_h.float().transpose(-2, -1)) * scale
+        if attn_mask is not None:
+            if attn_mask.dtype == torch.bool:
+                scores = scores.masked_fill(attn_mask, float('-inf'))
+            else:
+                scores = scores + attn_mask
+        if key_padding_mask is not None:
+            scores = scores.masked_fill(
+                key_padding_mask[:, None, None, :].bool(), float('-inf')
+            )
+        attn_weights = torch.softmax(scores, dim=-1)
+        if self.training and self.attention_dropout > 0:
+            attn_weights = F.dropout(attn_weights, p=self.attention_dropout)
+        context = torch.matmul(attn_weights, v_h.float()).to(q.dtype)
+        context = context.transpose(1, 2).contiguous().view(bs, sq, self.embed_dim)
+        return self.out_proj(context), attn_weights
+
+    def forward(self, q, k, v, key_padding_mask=None, attn_mask=None):
         """x: (batch, seqlen, hidden_dim) (where hidden_dim = num heads * head dim)
         key_padding_mask: bool tensor of shape (batch, seqlen)
         """
         q, k, v = _in_projection_packed(q, k, v, self.in_proj_weight, self.in_proj_bias)
+        use_flash = (
+            self.inner_attn is not None
+            and q.is_cuda
+            and q.dtype in (torch.float16, torch.bfloat16)
+            and k.dtype in (torch.float16, torch.bfloat16)
+            and attn_mask is None
+        )
+        if not use_flash:
+            return self._pytorch_attn(
+                q, k, v, attn_mask=attn_mask, key_padding_mask=key_padding_mask
+            )
         q = rearrange(q, 'b s (h d) -> b s h d', h=self.num_heads)
         k = rearrange(k, 'b s (h d) -> b s h d', h=self.num_heads)
         v = rearrange(v, 'b s (h d) -> b s h d', h=self.num_heads)
         kv = torch.stack([k, v], dim=2)
-        
-        context, attn_weights = self.inner_attn(q, kv, key_padding_mask=key_padding_mask, causal=self.causal)
+
+        context, attn_weights = self.inner_attn(
+            q, kv, key_padding_mask=key_padding_mask, causal=self.causal
+        )
         return self.out_proj(rearrange(context, 'b s h d -> b s (h d)')), attn_weights
 
 
@@ -247,7 +305,10 @@ class MultiheadFlashAttention(BaseModule):
             if self.batch_first is False, else
             [bs, num_queries embed_dims].
         """
-        assert attn_mask is None, 'attn mask not supported now.'
+        if attn_mask is not None and HAS_FLASH_ATTN and query.is_cuda and query.dtype in (torch.float16, torch.bfloat16):
+            warnings.warn(
+                "attn_mask provided to MultiheadFlashAttention; falling back to PyTorch attention."
+            )
         if key is None:
             key = query
         if value is None:
@@ -277,7 +338,8 @@ class MultiheadFlashAttention(BaseModule):
             q=query,
             k=key,
             v=value,
-            key_padding_mask=key_padding_mask)[0]
+            key_padding_mask=key_padding_mask,
+            attn_mask=attn_mask)[0]
 
         if not self.batch_first:
             out = out.transpose(0, 1)

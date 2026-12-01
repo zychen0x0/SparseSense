@@ -93,6 +93,12 @@ class NuScenesSparse4DAdaptor(object):
         imgs = np.ascontiguousarray(np.stack(imgs, axis=0))
         input_dict["img"] = DC(to_tensor(imgs), stack=True)
 
+        if "points" in input_dict:
+            pts = np.ascontiguousarray(input_dict["points"], dtype=np.float32)
+            input_dict["points"] = DC(
+                to_tensor(pts).float(), stack=False, cpu_only=False
+            )
+
         for key in [
             'gt_map_labels', 
             'gt_map_pts',
@@ -240,3 +246,34 @@ class NormalizeMultiviewImage(object):
         repr_str = self.__class__.__name__
         repr_str += f"(mean={self.mean}, std={self.std}, to_rgb={self.to_rgb})"
         return repr_str
+
+
+@PIPELINES.register_module()
+class PointsRangeFilter(object):
+    """Filter LiDAR points within the configured 3D spatial range.
+
+    Args:
+        point_cloud_range (list[float]): [x_min, y_min, z_min, x_max, y_max, z_max].
+    """
+
+    def __init__(self, point_cloud_range):
+        self.point_cloud_range = np.asarray(point_cloud_range, dtype=np.float32)
+
+    def __call__(self, results):
+        points = results["points"]
+        mask = (
+            (points[:, 0] >= self.point_cloud_range[0])
+            & (points[:, 1] >= self.point_cloud_range[1])
+            & (points[:, 2] >= self.point_cloud_range[2])
+            & (points[:, 0] <= self.point_cloud_range[3])
+            & (points[:, 1] <= self.point_cloud_range[4])
+            & (points[:, 2] <= self.point_cloud_range[5])
+        )
+        results["points"] = points[mask]
+        return results
+
+    def __repr__(self):
+        return (
+            f"{self.__class__.__name__}"
+            f"(point_cloud_range={self.point_cloud_range.tolist()})"
+        )

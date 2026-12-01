@@ -99,10 +99,12 @@ class NuScenes3DDataset(Dataset):
         keep_consistent_seq_aug=True,
         work_dir=None,
         eval_config=None,
+        with_planning_gt=True,
     ):
         self.version = version
         self.load_interval = load_interval
         self.use_valid_flag = use_valid_flag
+        self.with_planning_gt = with_planning_gt
         super().__init__()
         self.data_root = data_root
         self.ann_file = ann_file
@@ -396,7 +398,7 @@ class NuScenes3DDataset(Dataset):
             anns_results['gt_agent_fut_trajs'] = info['gt_agent_fut_trajs'][mask]
             anns_results['gt_agent_fut_masks'] = info['gt_agent_fut_masks'][mask]
 
-        if 'gt_ego_fut_trajs' in info:
+        if self.with_planning_gt and 'gt_ego_fut_trajs' in info:
             anns_results['gt_ego_fut_trajs'] = info['gt_ego_fut_trajs']
             anns_results['gt_ego_fut_masks'] = info['gt_ego_fut_masks']
             anns_results['gt_ego_fut_cmd'] = info['gt_ego_fut_cmd']

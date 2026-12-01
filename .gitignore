@@ -19,3 +19,14 @@ __pycache__/
 
 job_scripts/
 temp_ops/
+
+# --- SparseSense Local & Large Artifacts ---
+docker/
+work_dirs/
+*.ckpt
+*.pkl
+*.mp4
+*.avi
+*.tar
+*.tgz
+*.zip

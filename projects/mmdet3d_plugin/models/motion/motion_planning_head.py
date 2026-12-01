@@ -61,12 +61,16 @@ class MotionPlanningHead(BaseModule):
         planning_decoder=None,
         num_det=50,
         num_map=10,
+        use_planning=True,
+        use_agent_map_interaction=False,
     ):
         super(MotionPlanningHead, self).__init__()
         self.fut_ts = fut_ts
         self.fut_mode = fut_mode
         self.ego_fut_ts = ego_fut_ts
         self.ego_fut_mode = ego_fut_mode
+        self.use_planning = use_planning
+        self.use_agent_map_interaction = use_agent_map_interaction
 
         self.decouple_attn = decouple_attn
         self.operation_order = operation_order
@@ -76,19 +80,30 @@ class MotionPlanningHead(BaseModule):
             if cfg is None:
                 return None
             return build_from_cfg(cfg, registry)
-        
-        self.instance_queue = build(instance_queue, PLUGIN_LAYERS)
+
+        queue_cfg = copy.deepcopy(instance_queue) if instance_queue is not None else None
+        if queue_cfg is not None and "use_planning" not in queue_cfg:
+            queue_cfg["use_planning"] = self.use_planning
+        refine_cfg = copy.deepcopy(refine_layer) if refine_layer is not None else None
+        if refine_cfg is not None and "use_planning" not in refine_cfg:
+            refine_cfg["use_planning"] = self.use_planning
+
+        self.instance_queue = build(queue_cfg, PLUGIN_LAYERS)
         self.motion_sampler = build(motion_sampler, BBOX_SAMPLERS)
-        self.planning_sampler = build(planning_sampler, BBOX_SAMPLERS)
         self.motion_decoder = build(motion_decoder, BBOX_CODERS)
-        self.planning_decoder = build(planning_decoder, BBOX_CODERS)
+        if self.use_planning:
+            self.planning_sampler = build(planning_sampler, BBOX_SAMPLERS)
+            self.planning_decoder = build(planning_decoder, BBOX_CODERS)
+        else:
+            self.planning_sampler = None
+            self.planning_decoder = None
         self.op_config_map = {
             "temp_gnn": [temp_graph_model, ATTENTION],
             "gnn": [graph_model, ATTENTION],
             "cross_gnn": [cross_graph_model, ATTENTION],
             "norm": [norm_layer, NORM_LAYERS],
             "ffn": [ffn, FEEDFORWARD_NETWORK],
-            "refine": [refine_layer, PLUGIN_LAYERS],
+            "refine": [refine_cfg, PLUGIN_LAYERS],
         }
         self.layers = nn.ModuleList(
             [
@@ -111,14 +126,20 @@ class MotionPlanningHead(BaseModule):
 
         self.motion_loss_cls = build_loss(motion_loss_cls)
         self.motion_loss_reg = build_loss(motion_loss_reg)
-        self.plan_loss_cls = build_loss(plan_loss_cls)
-        self.plan_loss_reg = build_loss(plan_loss_reg)
-        self.plan_loss_status = build_loss(plan_loss_status)
+        if self.use_planning:
+            self.plan_loss_cls = build_loss(plan_loss_cls)
+            self.plan_loss_reg = build_loss(plan_loss_reg)
+            self.plan_loss_status = build_loss(plan_loss_status)
+        else:
+            self.plan_loss_cls = None
+            self.plan_loss_reg = None
+            self.plan_loss_status = None
 
         # motion init
-        motion_anchor = np.load(motion_anchor)
+        if isinstance(motion_anchor, str):
+            motion_anchor = np.load(motion_anchor)
         self.motion_anchor = nn.Parameter(
-            torch.tensor(motion_anchor, dtype=torch.float32),
+            torch.as_tensor(motion_anchor, dtype=torch.float32),
             requires_grad=False,
         )
         self.motion_anchor_encoder = nn.Sequential(
@@ -126,16 +147,29 @@ class MotionPlanningHead(BaseModule):
             Linear(embed_dims, embed_dims),
         )
 
-        # plan anchor init
-        plan_anchor = np.load(plan_anchor)
-        self.plan_anchor = nn.Parameter(
-            torch.tensor(plan_anchor, dtype=torch.float32),
-            requires_grad=False,
-        )
-        self.plan_anchor_encoder = nn.Sequential(
-            *linear_relu_ln(embed_dims, 1, 1),
-            Linear(embed_dims, embed_dims),
-        )
+        if self.use_agent_map_interaction:
+            self.mode_context_gate = nn.Sequential(
+                Linear(embed_dims * 2, embed_dims),
+                nn.Sigmoid(),
+            )
+        else:
+            self.mode_context_gate = None
+
+        # plan anchor init (only when planning head is active)
+        if self.use_planning:
+            if isinstance(plan_anchor, str):
+                plan_anchor = np.load(plan_anchor)
+            self.plan_anchor = nn.Parameter(
+                torch.as_tensor(plan_anchor, dtype=torch.float32),
+                requires_grad=False,
+            )
+            self.plan_anchor_encoder = nn.Sequential(
+                *linear_relu_ln(embed_dims, 1, 1),
+                Linear(embed_dims, embed_dims),
+            )
+        else:
+            self.plan_anchor = None
+            self.plan_anchor_encoder = None
 
         self.num_det = num_det
         self.num_map = num_map
@@ -220,18 +254,33 @@ class MotionPlanningHead(BaseModule):
         det_classification = det_output["classification"][-1].sigmoid()
         det_anchors = det_output["prediction"][-1]
         det_confidence = det_classification.max(dim=-1).values
+        det_k = min(self.num_det, instance_feature.shape[1])
         _, (instance_feature_selected, anchor_embed_selected) = topk(
-            det_confidence, self.num_det, instance_feature, anchor_embed
+            det_confidence, det_k, instance_feature, anchor_embed
         )
 
-        map_instance_feature = map_output["instance_feature"]
-        map_anchor_embed = map_output["anchor_embed"]
-        map_classification = map_output["classification"][-1].sigmoid()
-        map_anchors = map_output["prediction"][-1]
-        map_confidence = map_classification.max(dim=-1).values
-        _, (map_instance_feature_selected, map_anchor_embed_selected) = topk(
-            map_confidence, self.num_map, map_instance_feature, map_anchor_embed
-        )
+        if map_output is not None:
+            map_instance_feature = map_output["instance_feature"]
+            map_anchor_embed = map_output["anchor_embed"]
+            map_classification = map_output["classification"][-1].sigmoid()
+            map_anchors = map_output["prediction"][-1]
+            map_confidence = map_classification.max(dim=-1).values
+            map_k = min(self.num_map, map_instance_feature.shape[1])
+            _, (
+                map_instance_feature_selected,
+                map_anchor_embed_selected,
+                map_anchors_selected,
+            ) = topk(
+                map_confidence,
+                map_k,
+                map_instance_feature,
+                map_anchor_embed,
+                map_anchors,
+            )
+        else:
+            map_instance_feature_selected = None
+            map_anchor_embed_selected = None
+            map_anchors_selected = None
 
         # =========== get ego/temporal feature/anchor ===========
         bs, num_anchor, dim = instance_feature.shape
@@ -249,29 +298,37 @@ class MotionPlanningHead(BaseModule):
             mask,
             anchor_handler,
         )
-        ego_anchor_embed = anchor_encoder(ego_anchor)
         temp_anchor_embed = anchor_encoder(temp_anchor)
         temp_instance_feature = temp_instance_feature.flatten(0, 1)
         temp_anchor_embed = temp_anchor_embed.flatten(0, 1)
         temp_mask = temp_mask.flatten(0, 1)
 
-        # =========== mode anchor init ===========
+        # =========== mode anchor & query init ===========
         motion_anchor = self.get_motion_anchor(det_classification, det_anchors)
-        plan_anchor = torch.tile(
-            self.plan_anchor[None], (bs, 1, 1, 1, 1)
+        motion_mode_query = self.motion_anchor_encoder(
+            gen_sineembed_for_position(motion_anchor[..., -1, :], hidden_dim=self.embed_dims)
         )
 
-        # =========== mode query init ===========
-        motion_mode_query = self.motion_anchor_encoder(gen_sineembed_for_position(motion_anchor[..., -1, :]))
-        plan_pos = gen_sineembed_for_position(plan_anchor[..., -1, :])
-        plan_mode_query = self.plan_anchor_encoder(plan_pos).flatten(1, 2).unsqueeze(1)
+        if self.use_planning:
+            ego_anchor_embed = anchor_encoder(ego_anchor)
+            plan_anchor = torch.tile(
+                self.plan_anchor[None], (bs, 1, 1, 1, 1)
+            )
+            plan_pos = gen_sineembed_for_position(plan_anchor[..., -1, :], hidden_dim=self.embed_dims)
+            plan_mode_query = self.plan_anchor_encoder(plan_pos).flatten(1, 2).unsqueeze(1)
 
-        # =========== cat instance and ego ===========
-        instance_feature_selected = torch.cat([instance_feature_selected, ego_feature], dim=1)
-        anchor_embed_selected = torch.cat([anchor_embed_selected, ego_anchor_embed], dim=1)
-
-        instance_feature = torch.cat([instance_feature, ego_feature], dim=1)
-        anchor_embed = torch.cat([anchor_embed, ego_anchor_embed], dim=1)
+            instance_feature_selected = torch.cat(
+                [instance_feature_selected, ego_feature], dim=1
+            )
+            anchor_embed_selected = torch.cat(
+                [anchor_embed_selected, ego_anchor_embed], dim=1
+            )
+            instance_feature = torch.cat([instance_feature, ego_feature], dim=1)
+            anchor_embed = torch.cat([anchor_embed, ego_anchor_embed], dim=1)
+            total_tokens = num_anchor + 1
+        else:
+            plan_mode_query = None
+            total_tokens = num_anchor
 
         # =================== forward the layers ====================
         motion_classification = []
@@ -292,7 +349,7 @@ class MotionPlanningHead(BaseModule):
                     key_pos=temp_anchor_embed,
                     key_padding_mask=temp_mask,
                 )
-                instance_feature = instance_feature.reshape(bs, num_anchor + 1, dim)
+                instance_feature = instance_feature.reshape(bs, total_tokens, dim)
             elif op == "gnn":
                 instance_feature = self.graph_model(
                     i,
@@ -305,49 +362,73 @@ class MotionPlanningHead(BaseModule):
             elif op == "norm" or op == "ffn":
                 instance_feature = self.layers[i](instance_feature)
             elif op == "cross_gnn":
-                instance_feature = self.layers[i](
-                    instance_feature,
-                    key=map_instance_feature_selected,
-                    query_pos=anchor_embed,
-                    key_pos=map_anchor_embed_selected,
-                )
+                if map_instance_feature_selected is not None:
+                    cross_kwargs = {}
+                    if getattr(self.layers[i], "supports_spatial_anchors", False):
+                        cross_kwargs["agent_anchors"] = det_anchors
+                        cross_kwargs["map_anchors"] = map_anchors_selected
+                    instance_feature = self.layers[i](
+                        instance_feature,
+                        key=map_instance_feature_selected,
+                        query_pos=anchor_embed,
+                        key_pos=map_anchor_embed_selected,
+                        **cross_kwargs,
+                    )
             elif op == "refine":
-                motion_query = motion_mode_query + (instance_feature + anchor_embed)[:, :num_anchor].unsqueeze(2)
-                plan_query = plan_mode_query + (instance_feature + anchor_embed)[:, num_anchor:].unsqueeze(2) 
-                (
-                    motion_cls,
-                    motion_reg,
-                    plan_cls,
-                    plan_reg,
-                    plan_status,
-                ) = self.layers[i](
-                    motion_query,
-                    plan_query,
-                    instance_feature[:, num_anchor:],
-                    anchor_embed[:, num_anchor:],
-                )
+                agent_ctx = (instance_feature + anchor_embed)[:, :num_anchor].unsqueeze(2)
+                if self.mode_context_gate is not None:
+                    ctx_expand = agent_ctx.expand_as(motion_mode_query)
+                    gate = self.mode_context_gate(
+                        torch.cat([motion_mode_query, ctx_expand], dim=-1)
+                    )
+                    motion_query = gate * motion_mode_query + ctx_expand
+                else:
+                    motion_query = motion_mode_query + agent_ctx
+
+                if self.use_planning:
+                    plan_query = (
+                        plan_mode_query
+                        + (instance_feature + anchor_embed)[:, num_anchor:].unsqueeze(2)
+                    )
+                    (
+                        motion_cls,
+                        motion_reg,
+                        plan_cls,
+                        plan_reg,
+                        plan_status,
+                    ) = self.layers[i](
+                        motion_query,
+                        plan_query,
+                        instance_feature[:, num_anchor:],
+                        anchor_embed[:, num_anchor:],
+                    )
+                    planning_classification.append(plan_cls)
+                    planning_prediction.append(plan_reg)
+                    planning_status.append(plan_status)
+                else:
+                    motion_cls, motion_reg, _, _, _ = self.layers[i](motion_query)
+
                 motion_classification.append(motion_cls)
                 motion_prediction.append(motion_reg)
-                planning_classification.append(plan_cls)
-                planning_prediction.append(plan_reg)
-                planning_status.append(plan_status)
-        
-        self.instance_queue.cache_motion(instance_feature[:, :num_anchor], det_output, metas)
-        self.instance_queue.cache_planning(instance_feature[:, num_anchor:], plan_status)
 
+        self.instance_queue.cache_motion(instance_feature[:, :num_anchor], det_output, metas)
         motion_output = {
             "classification": motion_classification,
             "prediction": motion_prediction,
             "period": self.instance_queue.period,
             "anchor_queue": self.instance_queue.anchor_queue,
         }
-        planning_output = {
-            "classification": planning_classification,
-            "prediction": planning_prediction,
-            "status": planning_status,
-            "period": self.instance_queue.ego_period,
-            "anchor_queue": self.instance_queue.ego_anchor_queue,
-        }
+        if self.use_planning:
+            self.instance_queue.cache_planning(instance_feature[:, num_anchor:], plan_status)
+            planning_output = {
+                "classification": planning_classification,
+                "prediction": planning_prediction,
+                "status": planning_status,
+                "period": self.instance_queue.ego_period,
+                "anchor_queue": self.instance_queue.ego_anchor_queue,
+            }
+        else:
+            planning_output = None
         return motion_output, planning_output
     
     def loss(self,
@@ -359,8 +440,9 @@ class MotionPlanningHead(BaseModule):
         loss = {}
         motion_loss = self.loss_motion(motion_model_outs, data, motion_loss_cache)
         loss.update(motion_loss)
-        planning_loss = self.loss_planning(planning_model_outs, data)
-        loss.update(planning_loss)
+        if self.use_planning and planning_model_outs is not None:
+            planning_loss = self.loss_planning(planning_model_outs, data)
+            loss.update(planning_loss)
         return loss
 
     @force_fp32(apply_to=("model_outs"))
@@ -473,11 +555,18 @@ class MotionPlanningHead(BaseModule):
             det_output.get("quality"),
             motion_output,
         )
-        planning_result = self.planning_decoder.decode(
-            det_output,
-            motion_output,
-            planning_output, 
-            data,
-        )
+        if self.use_planning and self.planning_decoder is not None and planning_output is not None:
+            planning_result = self.planning_decoder.decode(
+                det_output,
+                motion_output,
+                planning_output, 
+                data,
+            )
+        else:
+            planning_result = None
 
         return motion_result, planning_result
+
+
+HEADS.register_module(name="SparseMotionHead", module=MotionPlanningHead)
+SparseMotionHead = MotionPlanningHead

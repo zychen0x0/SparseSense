@@ -12,8 +12,8 @@ from projects.mmdet3d_plugin.datasets.utils import box3d_to_corners
 
 @BBOX_CODERS.register_module()
 class SparseBox3DMotionDecoder(SparseBox3DDecoder):
-    def __init__(self):
-        super(SparseBox3DMotionDecoder, self).__init__()
+    def __init__(self, *args, **kwargs):
+        super(SparseBox3DMotionDecoder, self).__init__(*args, **kwargs)
 
     def decode(
         self,
@@ -34,8 +34,9 @@ class SparseBox3DMotionDecoder(SparseBox3DDecoder):
 
         box_preds = box_preds[output_idx]
         bs, num_pred, num_cls = cls_scores.shape
+        k = min(self.num_output, num_pred * num_cls)
         cls_scores, indices = cls_scores.flatten(start_dim=1).topk(
-            self.num_output, dim=1, sorted=self.sorted
+            k, dim=1, sorted=self.sorted
         )
         if not squeeze_cls:
             cls_ids = indices % num_cls

@@ -91,13 +91,20 @@ def parse_args():
         '--out-dir', 
         default='vis',
         help='directory where visualize results will be saved')
+    parser.add_argument(
+        '--no-planning',
+        action='store_true',
+        help='disable planning visualization (for SparseSense perception+motion models)')
     args = parser.parse_args()
 
     return args
 
 def main():
     args = parse_args()
-    visualizer = Visualizer(args, plot_choices)
+    choices = dict(plot_choices)
+    if args.no_planning:
+        choices['planning'] = False
+    visualizer = Visualizer(args, choices)
 
     for idx in tqdm(range(START, END, INTERVAL)):
         if idx > len(visualizer.results):

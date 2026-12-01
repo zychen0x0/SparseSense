@@ -69,6 +69,9 @@ class SparseLineLoss(nn.Module):
         loss_line,
         num_sample=20,
         roi_size=(30, 60),
+        dir_loss_weight=0.0,
+        curv_loss_weight=0.0,
+        dir_eps=1e-6,
     ):
         super().__init__()
 
@@ -80,6 +83,73 @@ class SparseLineLoss(nn.Module):
         self.loss_line = build(loss_line, LOSSES)
         self.num_sample = num_sample
         self.roi_size = roi_size
+        self.dir_loss_weight = float(dir_loss_weight)
+        self.curv_loss_weight = float(curv_loss_weight)
+        self.dir_eps = float(dir_eps)
+
+    def _compute_geometric_continuity_losses(
+        self, line, line_target, weight=None, avg_factor=None
+    ):
+        dtype = line.dtype
+        if line.shape[0] == 0 or self.num_sample < 3:
+            zero = line.sum() * 0.0
+            losses = {}
+            if self.dir_loss_weight > 0:
+                losses["dir"] = zero
+            if self.curv_loss_weight > 0:
+                losses["curv"] = zero
+            return losses
+
+        pred_pts = line.view(-1, self.num_sample, 2)
+        tgt_pts = line_target.view(-1, self.num_sample, 2)
+        if weight is not None:
+            w_pts = weight.view(-1, self.num_sample, 2).abs().sum(dim=-1) > 0
+        else:
+            w_pts = torch.ones(
+                pred_pts.shape[:2], dtype=torch.bool, device=pred_pts.device
+            )
+
+        num_lines = pred_pts.shape[0]
+        denom = float(avg_factor) if avg_factor is not None else float(max(num_lines, 1))
+        denom = max(denom, 1.0)
+        losses = {}
+
+        if self.dir_loss_weight > 0:
+            d_pred = pred_pts[:, 1:, :] - pred_pts[:, :-1, :]
+            d_tgt = tgt_pts[:, 1:, :] - tgt_pts[:, :-1, :]
+            len_tgt = torch.linalg.norm(d_tgt, dim=-1)
+            seg_valid = w_pts[:, 1:] & w_pts[:, :-1] & (len_tgt > 1e-4)
+            len_pred = torch.linalg.norm(d_pred, dim=-1)
+            u_pred = d_pred / len_pred.unsqueeze(-1).clamp(min=self.dir_eps)
+            u_tgt = d_tgt / len_tgt.unsqueeze(-1).clamp(min=self.dir_eps)
+            cos_err = (1.0 - (u_pred * u_tgt).sum(dim=-1)) * seg_valid.to(dtype)
+            vec_err = smooth_l1_loss(
+                d_pred,
+                d_tgt,
+                weight=seg_valid.unsqueeze(-1).to(dtype),
+                reduction="sum",
+                beta=0.01,
+            )
+            seg_scale = denom * max(self.num_sample - 1, 1)
+            losses["dir"] = (
+                (cos_err.sum() + vec_err) / seg_scale
+            ) * self.dir_loss_weight
+
+        if self.curv_loss_weight > 0:
+            dd_pred = pred_pts[:, 2:, :] - 2.0 * pred_pts[:, 1:-1, :] + pred_pts[:, :-2, :]
+            dd_tgt = tgt_pts[:, 2:, :] - 2.0 * tgt_pts[:, 1:-1, :] + tgt_pts[:, :-2, :]
+            curv_valid = w_pts[:, 2:] & w_pts[:, 1:-1] & w_pts[:, :-2]
+            curv_err = smooth_l1_loss(
+                dd_pred,
+                dd_tgt,
+                weight=curv_valid.unsqueeze(-1).to(dtype),
+                reduction="sum",
+                beta=0.01,
+            )
+            curv_scale = denom * max(self.num_sample - 2, 1)
+            losses["curv"] = (curv_err / curv_scale) * self.curv_loss_weight
+
+        return losses
 
     def forward(
         self,
@@ -99,6 +169,15 @@ class SparseLineLoss(nn.Module):
             line, line_target, weight=weight, avg_factor=avg_factor
         )
         output[f"{prefix}loss_line{suffix}"] = line_loss
+
+        if self.dir_loss_weight > 0 or self.curv_loss_weight > 0:
+            geo_losses = self._compute_geometric_continuity_losses(
+                line, line_target, weight=weight, avg_factor=avg_factor
+            )
+            if "dir" in geo_losses:
+                output[f"{prefix}loss_line_dir{suffix}"] = geo_losses["dir"]
+            if "curv" in geo_losses:
+                output[f"{prefix}loss_line_curv{suffix}"] = geo_losses["curv"]
 
         return output
 

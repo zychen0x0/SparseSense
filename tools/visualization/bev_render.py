@@ -313,7 +313,7 @@ class BEVRender:
             plt.plot(x, y, color=color, linewidth=3, marker='o', linestyle='-', markersize=7)
 
     def draw_planning_gt(self, data):
-        if not self.plot_choices['planning']:
+        if not self.plot_choices.get('planning', False) or 'gt_ego_fut_masks' not in data:
             return
 
         # draw planning gt
@@ -404,5 +404,7 @@ class BEVRender:
         self.axes.imshow(legend, extent=(15, 40, -40, -30))
 
     def _render_command(self, data):
+        if not self.plot_choices.get('planning', False) or 'gt_ego_fut_cmd' not in data:
+            return
         cmd = data['gt_ego_fut_cmd'].argmax()
         self.axes.text(-38, -38, CMD_LIST[cmd], fontsize=60)

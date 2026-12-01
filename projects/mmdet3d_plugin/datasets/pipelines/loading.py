@@ -186,3 +186,113 @@ class LoadPointsFromFile(object):
 
         results["points"] = points
         return results
+
+
+@PIPELINES.register_module()
+class LoadPointsFromMultiSweeps(object):
+    """Load and transform multi-sweep LiDAR point clouds to keyframe LiDAR frame.
+
+    Args:
+        sweeps_num (int): Number of historical sweeps to accumulate (excluding keyframe).
+        load_dim (int): Feature dimension of each stored point cloud file.
+        use_dim (list[int] | int): Dimensions kept after setting dim 4 to delta-t.
+        file_client_args (dict): File client configuration for loading `.pcd.bin`.
+        pad_empty_sweeps (bool): Whether to repeat keyframe points when sweeps are empty.
+        remove_close (bool): Whether to drop close-range ego vehicle self-hits.
+        close_radius (float): XY radius threshold in meters for `remove_close`.
+        test_mode (bool): If False, randomly subsample sweeps during training.
+    """
+
+    def __init__(
+        self,
+        sweeps_num=9,
+        load_dim=5,
+        use_dim=[0, 1, 2, 3, 4],
+        file_client_args=dict(backend="disk"),
+        pad_empty_sweeps=False,
+        remove_close=True,
+        close_radius=1.0,
+        test_mode=False,
+    ):
+        self.sweeps_num = sweeps_num
+        self.load_dim = load_dim
+        if isinstance(use_dim, int):
+            use_dim = list(range(use_dim))
+        self.use_dim = use_dim
+        self.file_client_args = file_client_args.copy()
+        self.file_client = None
+        self.pad_empty_sweeps = pad_empty_sweeps
+        self.remove_close = remove_close
+        self.close_radius = close_radius
+        self.test_mode = test_mode
+
+    def _load_points(self, pts_filename):
+        if self.file_client is None:
+            self.file_client = mmcv.FileClient(**self.file_client_args)
+        try:
+            pts_bytes = self.file_client.get(pts_filename)
+            points = np.frombuffer(pts_bytes, dtype=np.float32)
+        except ConnectionError:
+            mmcv.check_file_exist(pts_filename)
+            if pts_filename.endswith(".npy"):
+                points = np.load(pts_filename)
+            else:
+                points = np.fromfile(pts_filename, dtype=np.float32)
+        return points.reshape(-1, self.load_dim).copy()
+
+    def _remove_close(self, points):
+        x_filt = np.abs(points[:, 0]) < self.close_radius
+        y_filt = np.abs(points[:, 1]) < self.close_radius
+        return points[np.logical_not(np.logical_and(x_filt, y_filt))]
+
+    def __call__(self, results):
+        points = results["points"].copy()
+        # Pad or replace dim-4 (ring index) with delta time = 0.0 for keyframe
+        if points.shape[1] < 5:
+            dt_col = np.zeros((points.shape[0], 1), dtype=points.dtype)
+            points = np.concatenate([points, dt_col], axis=1)
+        else:
+            points[:, 4] = 0.0
+        if self.remove_close:
+            points = self._remove_close(points)
+
+        sweeps = results.get("sweeps", [])
+        ts = float(results["timestamp"])
+        sweep_points_list = [points]
+
+        if len(sweeps) == 0:
+            if self.pad_empty_sweeps and self.sweeps_num > 0:
+                for _ in range(self.sweeps_num):
+                    sweep_points_list.append(points.copy())
+        elif self.sweeps_num > 0:
+            if len(sweeps) <= self.sweeps_num:
+                choices = np.arange(len(sweeps))
+            elif self.test_mode:
+                choices = np.arange(self.sweeps_num)
+            else:
+                choices = np.random.choice(
+                    len(sweeps), self.sweeps_num, replace=False
+                )
+            for idx in choices:
+                sweep = sweeps[idx]
+                pts_sweep = self._load_points(sweep["data_path"])
+                if self.remove_close:
+                    pts_sweep = self._remove_close(pts_sweep)
+                pts_sweep[:, :3] = (
+                    pts_sweep[:, :3] @ sweep["sensor2lidar_rotation"].T
+                    + sweep["sensor2lidar_translation"]
+                )
+                sweep_ts = float(sweep["timestamp"]) / 1e6
+                dt = ts - sweep_ts
+                if pts_sweep.shape[1] < 5:
+                    dt_col = np.full(
+                        (pts_sweep.shape[0], 1), dt, dtype=pts_sweep.dtype
+                    )
+                    pts_sweep = np.concatenate([pts_sweep, dt_col], axis=1)
+                else:
+                    pts_sweep[:, 4] = dt
+                sweep_points_list.append(pts_sweep)
+
+        merged = np.concatenate(sweep_points_list, axis=0).astype(np.float32)
+        results["points"] = merged[:, self.use_dim]
+        return results

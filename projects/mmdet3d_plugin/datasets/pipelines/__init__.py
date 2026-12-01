@@ -1,6 +1,7 @@
 from .transform import (
     InstanceNameFilter,
     CircleObjectRangeFilter,
+    PointsRangeFilter,
     NormalizeMultiviewImage,
     NuScenesSparse4DAdaptor,
     MultiScaleDepthMapGenerator,
@@ -10,7 +11,11 @@ from .augment import (
     BBoxRotation,
     PhotoMetricDistortionMultiViewImage,
 )
-from .loading import LoadMultiViewImageFromFiles, LoadPointsFromFile
+from .loading import (
+    LoadMultiViewImageFromFiles,
+    LoadPointsFromFile,
+    LoadPointsFromMultiSweeps,
+)
 from .vectorize import VectorizeMap
 
 __all__ = [
@@ -18,11 +23,13 @@ __all__ = [
     "ResizeCropFlipImage",
     "BBoxRotation",
     "CircleObjectRangeFilter",
+    "PointsRangeFilter",
     "MultiScaleDepthMapGenerator",
     "NormalizeMultiviewImage",
     "PhotoMetricDistortionMultiViewImage",
     "NuScenesSparse4DAdaptor",
     "LoadMultiViewImageFromFiles",
     "LoadPointsFromFile",
+    "LoadPointsFromMultiSweeps",
     "VectorizeMap",
 ]

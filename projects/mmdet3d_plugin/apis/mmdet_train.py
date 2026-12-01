@@ -137,12 +137,26 @@ def custom_train_detector(
     # an ugly workaround to make .log and .log.json filenames the same
     runner.timestamp = timestamp
 
-    # fp16 setting
+    # fp16 & gradient accumulation setting
     fp16_cfg = cfg.get("fp16", None)
     if fp16_cfg is not None:
-        optimizer_config = Fp16OptimizerHook(
-            **cfg.optimizer_config, **fp16_cfg, distributed=distributed
-        )
+        opt_cfg = cfg.optimizer_config.copy()
+        opt_type = opt_cfg.pop("type", None)
+        if opt_type == "GradientCumulativeFp16OptimizerHook":
+            from mmcv.runner import GradientCumulativeFp16OptimizerHook
+
+            optimizer_config = GradientCumulativeFp16OptimizerHook(
+                **opt_cfg, **fp16_cfg, distributed=distributed
+            )
+        elif opt_type is not None:
+            optimizer_config = build_from_cfg(
+                dict(type=opt_type, **opt_cfg, **fp16_cfg, distributed=distributed),
+                HOOKS,
+            )
+        else:
+            optimizer_config = Fp16OptimizerHook(
+                **opt_cfg, **fp16_cfg, distributed=distributed
+            )
     elif distributed and "type" not in cfg.optimizer_config:
         optimizer_config = OptimizerHook(**cfg.optimizer_config)
     else:
