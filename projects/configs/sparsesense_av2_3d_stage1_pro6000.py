@@ -100,6 +100,7 @@ model = dict(
         embed_dims=embed_dims,
         with_cp=False,
         use_ground_prior=True,
+        ground_height=0.0,
     ),
     head=dict(
         type="SparseSenseHead",
@@ -570,6 +571,7 @@ default_hooks = dict(
     logger=dict(type="LoggerHook", interval=50),
     checkpoint=dict(type="CheckpointHook", interval=1, max_keep_ckpts=3, save_best="av2/mAP_3D", rule="greater"),
 )
+auto_scale_lr = dict(enable=True, base_batch_size=8)
 env_cfg = dict(
     cudnn_benchmark=True,
     mp_cfg=dict(mp_start_method="fork", opencv_num_threads=0),

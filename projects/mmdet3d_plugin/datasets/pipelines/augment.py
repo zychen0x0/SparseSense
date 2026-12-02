@@ -26,12 +26,11 @@ class ResizeCropFlipImage(object):
             new_imgs.append(np.array(img).astype(np.float32))
             results["lidar2img"][i] = mat @ results["lidar2img"][i]
             if "cam_intrinsic" in results:
-                rs = cfg_i.get("resize", 1.0)
-                if isinstance(rs, (tuple, list)):
-                    results["cam_intrinsic"][i][0, :3] *= rs[0]
-                    results["cam_intrinsic"][i][1, :3] *= rs[1]
-                else:
-                    results["cam_intrinsic"][i][:2, :3] *= rs
+                K_new = mat[:3, :3] @ results["cam_intrinsic"][i][:3, :3]
+                # Keep fx, fy positive magnitude even under horizontal flip (DenseDepthNet focal scale)
+                K_new[0, 0] = abs(K_new[0, 0])
+                K_new[1, 1] = abs(K_new[1, 1])
+                results["cam_intrinsic"][i][:3, :3] = K_new
 
         results["img"] = new_imgs
         results["img_shape"] = [x.shape[:2] for x in new_imgs]
@@ -117,6 +116,8 @@ class BBoxRotation(object):
         num_view = len(results["lidar2img"])
         for view in range(num_view):
             results["lidar2img"][view] = results["lidar2img"][view] @ rot_mat_inv
+            if "lidar2cam" in results and view < len(results["lidar2cam"]):
+                results["lidar2cam"][view] = results["lidar2cam"][view] @ rot_mat_inv
         if "lidar2global" in results:
             results["lidar2global"] = results["lidar2global"] @ rot_mat_inv
         if "gt_bboxes_3d" in results and len(results["gt_bboxes_3d"]) > 0:

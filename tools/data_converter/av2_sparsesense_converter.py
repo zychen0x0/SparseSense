@@ -14,6 +14,8 @@ All geometric quantities use SparseSense's unified right-handed metric frame:
 """
 
 import argparse
+import concurrent.futures
+import os
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -143,9 +145,21 @@ def convert_single_scenario(
     fut_dt: float = 0.5,
     roi_size: Tuple[float, float, float] = (30.0, 60.0, 12.0),
     global_track_map: Optional[Dict[str, int]] = None,
+    av2_root: Optional[Path] = None,
+    scene_idx: int = 0,
 ) -> List[dict]:
     if global_track_map is None:
         global_track_map = {}
+
+    def _portable_path(p: Path) -> str:
+        if av2_root is not None:
+            try:
+                return p.relative_to(av2_root).as_posix()
+            except ValueError:
+                pass
+        return p.as_posix()
+
+    id_base = int(scene_idx + 1) * 100_000
 
     scene_id = scene_dir.name
     pose_df = feather.read_table(scene_dir / "city_SE3_egovehicle.feather").to_pydict()
@@ -261,7 +275,7 @@ def convert_single_scenario(
             ts = int(adf["timestamp_ns"][i])
             uid = f"{scene_id}_{adf['track_uuid'][i]}"
             if uid not in global_track_map:
-                global_track_map[uid] = len(global_track_map) + 1
+                global_track_map[uid] = id_base + len(global_track_map) + 1
             T_c_e = get_city_SE3_ego(ts)
             pos_av2 = np.array([adf["tx_m"][i], adf["ty_m"][i], adf["tz_m"][i]], dtype=np.float64)
             pos_city = T_c_e[:3, :3] @ pos_av2 + T_c_e[:3, 3]
@@ -305,7 +319,7 @@ def convert_single_scenario(
             T_cur_from_sw = global2lidar @ (T_city_ego_sw @ T_AV2_FROM_SS)
             sweeps.append(
                 {
-                    "data_path": str(lidar_files[s_k]),
+                    "data_path": _portable_path(lidar_files[s_k]),
                     "timestamp": int(lidar_ts_all[s_k] // 1000),
                     "sensor2lidar_rotation": T_cur_from_sw[:3, :3].astype(np.float32),
                     "sensor2lidar_translation": T_cur_from_sw[:3, 3].astype(np.float32),
@@ -314,15 +328,19 @@ def convert_single_scenario(
 
         # 7 Ring Cameras with exact timestamp-compensated `lidar2cam`
         cams = {}
+        missing_cam = False
         for cam in RING_CAMERAS:
             c_ts_arr, c_paths = cam_files[cam]
+            if len(c_paths) == 0:
+                missing_cam = True
+                break
             c_i = int(np.argmin(np.abs(c_ts_arr - ts_ns)))
             c_ts = int(c_ts_arr[c_i])
             T_city_cam = get_city_SE3_ego(c_ts) @ ego_SE3_sensor[cam]
             T_cam_from_ss_cur = np.linalg.inv(T_city_cam) @ lidar2global
             H_c, W_c = cam_hw[cam]
             cams[cam] = {
-                "data_path": str(c_paths[c_i]),
+                "data_path": _portable_path(c_paths[c_i]),
                 "timestamp": int(c_ts // 1000),
                 "lidar2cam": T_cam_from_ss_cur.astype(np.float64),
                 "cam_intrinsic": cam_K[cam].astype(np.float64),
@@ -330,6 +348,8 @@ def convert_single_scenario(
                 "height": H_c,
                 "width": W_c,
             }
+        if missing_cam:
+            continue
 
         # True-3D Map vectors in current SparseSense frame (+X right, +Y forward, +Z up)
         map_annos: Dict[int, List[np.ndarray]] = {0: [], 1: [], 2: []}
@@ -402,7 +422,7 @@ def convert_single_scenario(
                 "scene_token": scene_id,
                 "timestamp": ts_us,
                 "map_location": city_name,
-                "lidar_path": str(lidar_files[f_idx]),
+                "lidar_path": _portable_path(lidar_files[f_idx]),
                 "lidar2global": lidar2global.astype(np.float64),
                 "sweeps": sweeps,
                 "cams": cams,
@@ -503,6 +523,16 @@ def generate_av2_3d_kmeans_anchors(
     }
 
 
+def _convert_scene_worker(task: Tuple[int, Path, Path, int]) -> List[dict]:
+    s_idx, sc_dir, av2_root, stride = task
+    return convert_single_scenario(
+        sc_dir,
+        frame_stride=stride,
+        av2_root=av2_root,
+        scene_idx=s_idx,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="Convert Argoverse 2 Sensor dataset to SparseSense True-3D format.")
     parser.add_argument("--av2-root", type=str, required=True, help="Root directory containing train/ and/or val/")
@@ -512,6 +542,7 @@ def main():
     parser.add_argument("--max-scenes", type=int, default=-1, help="Optional scene cap for mini debugging")
     parser.add_argument("--num-det-anchors", type=int, default=900)
     parser.add_argument("--num-map-anchors", type=int, default=100)
+    parser.add_argument("--workers", type=int, default=min(8, max(1, (os.cpu_count() or 4) // 2)))
     args = parser.parse_args()
 
     av2_root = Path(args.av2_root)
@@ -527,16 +558,22 @@ def main():
         scenes = sorted([p for p in sp_dir.iterdir() if p.is_dir() and (p / "city_SE3_egovehicle.feather").exists()])
         if args.max_scenes > 0:
             scenes = scenes[: args.max_scenes]
-        print(f"[{split}] Converting {len(scenes)} scenarios (stride={args.frame_stride})...")
-        global_track_map: Dict[str, int] = {}
+        n_workers = max(1, min(int(args.workers), len(scenes))) if scenes else 1
+        print(f"[{split}] Converting {len(scenes)} scenarios (stride={args.frame_stride}, workers={n_workers})...", flush=True)
+
         all_infos = []
-        for idx, sc in enumerate(scenes):
-            sc_infos = convert_single_scenario(
-                sc, frame_stride=args.frame_stride, global_track_map=global_track_map
-            )
-            all_infos.extend(sc_infos)
-            if (idx + 1) % 10 == 0 or idx == len(scenes) - 1:
-                print(f"  [{split}] {idx + 1}/{len(scenes)} scenes -> {len(all_infos)} frames")
+        tasks = [(idx, sc, av2_root, args.frame_stride) for idx, sc in enumerate(scenes)]
+        if n_workers == 1 or len(tasks) <= 2:
+            for idx, t in enumerate(tasks):
+                all_infos.extend(_convert_scene_worker(t))
+                if (idx + 1) % 10 == 0 or idx == len(tasks) - 1:
+                    print(f"  [{split}] {idx + 1}/{len(tasks)} scenes -> {len(all_infos)} frames", flush=True)
+        else:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as pool:
+                for idx, sc_infos in enumerate(pool.map(_convert_scene_worker, tasks, chunksize=2)):
+                    all_infos.extend(sc_infos)
+                    if (idx + 1) % 20 == 0 or idx == len(tasks) - 1:
+                        print(f"  [{split}] {idx + 1}/{len(tasks)} scenes -> {len(all_infos)} frames", flush=True)
 
         pkl_path = out_dir / f"av2_infos_{split}.pkl"
         mmengine.dump(

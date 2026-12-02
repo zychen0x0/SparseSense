@@ -183,8 +183,11 @@ class AgentMapSpatialCrossAttention(BaseModule):
         seg = p_end - p_start
         seg_len = torch.linalg.norm(seg, dim=-1, keepdim=True).clamp(min=1e-4)
         u_map = seg / seg_len
-        cos_align = cos_y[:, :, None] * u_map[:, None, :, 0] + sin_y[:, :, None] * u_map[:, None, :, 1]
-        sin_align = cos_y[:, :, None] * u_map[:, None, :, 1] - sin_y[:, :, None] * u_map[:, None, :, 0]
+        # In SparseSense (+X right, +Y forward, yaw=0 facing +Y), agent forward unit vector is (-sin_y, +cos_y)
+        hx = -sin_y[:, :, None]
+        hy = cos_y[:, :, None]
+        cos_align = hx * u_map[:, None, :, 0] + hy * u_map[:, None, :, 1]
+        sin_align = hx * u_map[:, None, :, 1] - hy * u_map[:, None, :, 0]
         norm_len = (seg_len.squeeze(-1) / self.spatial_scale)[:, None, :].expand(bs, n_a, n_m)
 
         feats = [sx, sy, mx, my, ex, ey, log_dist, cos_align, sin_align, norm_len]

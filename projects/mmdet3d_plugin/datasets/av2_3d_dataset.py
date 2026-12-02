@@ -143,9 +143,25 @@ class AV23DDataset(Dataset):
                 self.flag = np.array(new_flags, dtype=np.int64)
 
     def _resolve_path(self, p: str) -> str:
-        if self.data_root and not osp.isabs(p) and not osp.exists(p):
-            return osp.join(self.data_root, p)
-        return p
+        p_norm = p.replace("\\", "/")
+        if osp.exists(p_norm):
+            return p_norm
+        if self.data_root:
+            if not osp.isabs(p_norm):
+                cand = osp.join(self.data_root, p_norm)
+                if osp.exists(cand):
+                    return cand
+            # Fallback: strip any foreign host prefix before {train,val,test}/<scene_id>/...
+            for split_tag in ("train/", "val/", "test/"):
+                marker = "/" + split_tag
+                if marker in p_norm:
+                    rel = split_tag + p_norm.split(marker, 1)[1]
+                    return osp.join(self.data_root, rel)
+                if p_norm.startswith(split_tag):
+                    return osp.join(self.data_root, p_norm)
+            if not osp.isabs(p_norm):
+                return osp.join(self.data_root, p_norm)
+        return p_norm
 
     def get_augmentation(self, info: Optional[dict] = None) -> Optional[dict]:
         """Build per-camera resize/crop configs unifying portrait `ring_front_center` & 6 landscape views."""
