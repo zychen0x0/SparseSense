@@ -1,3 +1,8 @@
+import os
+
+# PyTorch 2.6+ defaults `torch.load(..., weights_only=True)` which breaks MMEngine loading legacy `.tar` checkpoints
+os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+
 from mmengine.registry import DefaultScope, init_default_scope
 from mmdet3d.registry import (
     DATA_SAMPLERS,
