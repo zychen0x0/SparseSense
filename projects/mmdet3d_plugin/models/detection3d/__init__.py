@@ -7,3 +7,15 @@ from .detection3d_blocks import (
 )
 from .losses import SparseBox3DLoss
 from .detection3d_head import Sparse4DHead
+from .pv_prior import PVInstancePriorEnhancer
+
+__all__ = [
+    "SparseBox3DDecoder",
+    "SparseBox3DTarget",
+    "SparseBox3DRefinementModule",
+    "SparseBox3DKeyPointsGenerator",
+    "SparseBox3DEncoder",
+    "SparseBox3DLoss",
+    "Sparse4DHead",
+    "PVInstancePriorEnhancer",
+]

@@ -3,30 +3,35 @@ import torch
 import numpy as np
 from numpy import random
 import mmcv
+from shapely.geometry import LineString
 from mmdet3d.registry import TRANSFORMS
 from PIL import Image
 
 
 @TRANSFORMS.register_module(force=True)
 class ResizeCropFlipImage(object):
+    """Multi-view image resize/crop/flip supporting shared dict OR per-camera list of aug_configs (AV2)."""
+
     def __call__(self, results):
         aug_config = results.get("aug_config")
         if aug_config is None:
             return results
         imgs = results["img"]
         N = len(imgs)
+        per_cam = aug_config.get("per_cam_configs") if isinstance(aug_config, dict) else None
         new_imgs = []
         for i in range(N):
-            img, mat = self._img_transform(
-                np.uint8(imgs[i]), aug_config,
-            )
+            cfg_i = per_cam[i] if (per_cam is not None and i < len(per_cam)) else aug_config
+            img, mat = self._img_transform(np.uint8(imgs[i]), cfg_i)
             new_imgs.append(np.array(img).astype(np.float32))
             results["lidar2img"][i] = mat @ results["lidar2img"][i]
             if "cam_intrinsic" in results:
-                results["cam_intrinsic"][i][:3, :3] *= aug_config["resize"]
-                # results["cam_intrinsic"][i][:3, :3] = (
-                #     mat[:3, :3] @ results["cam_intrinsic"][i][:3, :3]
-                # )
+                rs = cfg_i.get("resize", 1.0)
+                if isinstance(rs, (tuple, list)):
+                    results["cam_intrinsic"][i][0, :3] *= rs[0]
+                    results["cam_intrinsic"][i][1, :3] *= rs[1]
+                else:
+                    results["cam_intrinsic"][i][:2, :3] *= rs
 
         results["img"] = new_imgs
         results["img_shape"] = [x.shape[:2] for x in new_imgs]
@@ -34,8 +39,12 @@ class ResizeCropFlipImage(object):
 
     def _img_transform(self, img, aug_configs):
         H, W = img.shape[:2]
-        resize = aug_configs.get("resize", 1)
-        resize_dims = (int(W * resize), int(H * resize))
+        resize = aug_configs.get("resize", 1.0)
+        if isinstance(resize, (tuple, list)):
+            rw, rh = float(resize[0]), float(resize[1])
+        else:
+            rw = rh = float(resize)
+        resize_dims = (int(round(W * rw)), int(round(H * rh)))
         crop = aug_configs.get("crop", [0, 0, *resize_dims])
         flip = aug_configs.get("flip", False)
         rotate = aug_configs.get("rotate", 0)
@@ -44,32 +53,33 @@ class ResizeCropFlipImage(object):
         if origin_dtype != np.uint8:
             min_value = img.min()
             max_vaule = img.max()
-            scale = 255 / (max_vaule - min_value)
+            scale = 255 / max(max_vaule - min_value, 1e-5)
             img = (img - min_value) * scale
             img = np.uint8(img)
         img = Image.fromarray(img)
         img = img.resize(resize_dims).crop(crop)
         if flip:
             img = img.transpose(method=Image.FLIP_LEFT_RIGHT)
-        img = img.rotate(rotate)
+        if rotate != 0:
+            img = img.rotate(rotate)
         img = np.array(img).astype(np.float32)
         if origin_dtype != np.uint8:
-            img = img.astype(np.float32)
             img = img / scale + min_value
 
         transform_matrix = np.eye(3)
-        transform_matrix[:2, :2] *= resize
+        transform_matrix[0, 0] = rw
+        transform_matrix[1, 1] = rh
         transform_matrix[:2, 2] -= np.array(crop[:2])
         if flip:
             flip_matrix = np.array(
                 [[-1, 0, crop[2] - crop[0]], [0, 1, 0], [0, 0, 1]]
             )
             transform_matrix = flip_matrix @ transform_matrix
-        rotate = rotate / 180 * np.pi
+        rotate_rad = rotate / 180 * np.pi
         rot_matrix = np.array(
             [
-                [np.cos(rotate), np.sin(rotate), 0],
-                [-np.sin(rotate), np.cos(rotate), 0],
+                [np.cos(rotate_rad), np.sin(rotate_rad), 0],
+                [-np.sin(rotate_rad), np.cos(rotate_rad), 0],
                 [0, 0, 1],
             ]
         )
@@ -84,7 +94,12 @@ class ResizeCropFlipImage(object):
 @TRANSFORMS.register_module(force=True)
 class BBoxRotation(object):
     def __call__(self, results):
-        angle = results["aug_config"]["rotate_3d"]
+        aug_cfg = results.get("aug_config")
+        if aug_cfg is None:
+            return results
+        angle = aug_cfg.get("rotate_3d", 0.0)
+        if angle == 0.0:
+            return results
         rot_cos = np.cos(angle)
         rot_sin = np.sin(angle)
 
@@ -97,24 +112,32 @@ class BBoxRotation(object):
             ]
         )
         rot_mat_inv = np.linalg.inv(rot_mat)
+        rot_2d_T = np.array([[rot_cos, rot_sin], [-rot_sin, rot_cos]], dtype=np.float32)
 
         num_view = len(results["lidar2img"])
         for view in range(num_view):
-            results["lidar2img"][view] = (
-                results["lidar2img"][view] @ rot_mat_inv
-            )
+            results["lidar2img"][view] = results["lidar2img"][view] @ rot_mat_inv
         if "lidar2global" in results:
             results["lidar2global"] = results["lidar2global"] @ rot_mat_inv
-        if "gt_bboxes_3d" in results:
-            results["gt_bboxes_3d"] = self.box_rotate(
-                results["gt_bboxes_3d"], angle
-            )
-        if "points" in results and angle != 0:
+        if "gt_bboxes_3d" in results and len(results["gt_bboxes_3d"]) > 0:
+            results["gt_bboxes_3d"] = self.box_rotate(results["gt_bboxes_3d"], angle)
+        if "points" in results and len(results["points"]) > 0:
             rot_mat_T = np.array(
                 [[rot_cos, rot_sin, 0], [-rot_sin, rot_cos, 0], [0, 0, 1]],
                 dtype=results["points"].dtype,
             )
             results["points"][:, :3] = results["points"][:, :3] @ rot_mat_T
+        if "map_geoms" in results:
+            new_geoms = {}
+            for lbl, g_list in results["map_geoms"].items():
+                new_geoms[lbl] = []
+                for g in g_list:
+                    pts = np.asarray(g.coords if hasattr(g, "coords") else g, dtype=np.float32).copy()
+                    pts[:, :2] = pts[:, :2] @ rot_2d_T
+                    new_geoms[lbl].append(LineString(pts))
+            results["map_geoms"] = new_geoms
+        if "gt_agent_fut_trajs" in results and len(results["gt_agent_fut_trajs"]) > 0:
+            results["gt_agent_fut_trajs"] = results["gt_agent_fut_trajs"] @ rot_2d_T
         return results
 
     @staticmethod
@@ -134,24 +157,6 @@ class BBoxRotation(object):
 
 @TRANSFORMS.register_module(force=True)
 class PhotoMetricDistortionMultiViewImage:
-    """Apply photometric distortion to image sequentially, every transformation
-    is applied with a probability of 0.5. The position of random contrast is in
-    second or second to last.
-    1. random brightness
-    2. random contrast (mode 0)
-    3. convert color from BGR to HSV
-    4. random saturation
-    5. random hue
-    6. convert color from HSV to BGR
-    7. random contrast (mode 1)
-    8. randomly swap channels
-    Args:
-        brightness_delta (int): delta of brightness.
-        contrast_range (tuple): range of contrast.
-        saturation_range (tuple): range of saturation.
-        hue_delta (int): delta of hue.
-    """
-
     def __init__(
         self,
         brightness_delta=32,
@@ -165,12 +170,6 @@ class PhotoMetricDistortionMultiViewImage:
         self.hue_delta = hue_delta
 
     def __call__(self, results):
-        """Call function to perform photometric distortion on images.
-        Args:
-            results (dict): Result dict from loading pipeline.
-        Returns:
-            dict: Result dict with images distorted.
-        """
         imgs = results["img"]
         new_imgs = []
         for img in imgs:
@@ -178,50 +177,25 @@ class PhotoMetricDistortionMultiViewImage:
                 "PhotoMetricDistortion needs the input image of dtype np.float32,"
                 ' please set "to_float32=True" in "LoadImageFromFile" pipeline'
             )
-            # random brightness
             if random.randint(2):
-                delta = random.uniform(
-                    -self.brightness_delta, self.brightness_delta
-                )
+                delta = random.uniform(-self.brightness_delta, self.brightness_delta)
                 img += delta
 
-            # mode == 0 --> do random contrast first
-            # mode == 1 --> do random contrast last
             mode = random.randint(2)
-            if mode == 1:
-                if random.randint(2):
-                    alpha = random.uniform(
-                        self.contrast_lower, self.contrast_upper
-                    )
-                    img *= alpha
+            if mode == 1 and random.randint(2):
+                img *= random.uniform(self.contrast_lower, self.contrast_upper)
 
-            # convert color from BGR to HSV
             img = mmcv.bgr2hsv(img)
-
-            # random saturation
             if random.randint(2):
-                img[..., 1] *= random.uniform(
-                    self.saturation_lower, self.saturation_upper
-                )
-
-            # random hue
+                img[..., 1] *= random.uniform(self.saturation_lower, self.saturation_upper)
             if random.randint(2):
                 img[..., 0] += random.uniform(-self.hue_delta, self.hue_delta)
                 img[..., 0][img[..., 0] > 360] -= 360
                 img[..., 0][img[..., 0] < 0] += 360
-
-            # convert color from HSV to BGR
             img = mmcv.hsv2bgr(img)
 
-            # random contrast
-            if mode == 0:
-                if random.randint(2):
-                    alpha = random.uniform(
-                        self.contrast_lower, self.contrast_upper
-                    )
-                    img *= alpha
-
-            # randomly swap channels
+            if mode == 0 and random.randint(2):
+                img *= random.uniform(self.contrast_lower, self.contrast_upper)
             if random.randint(2):
                 img = img[..., random.permutation(3)]
             new_imgs.append(img)
@@ -229,11 +203,9 @@ class PhotoMetricDistortionMultiViewImage:
         return results
 
     def __repr__(self):
-        repr_str = self.__class__.__name__
-        repr_str += f"(\nbrightness_delta={self.brightness_delta},\n"
-        repr_str += "contrast_range="
-        repr_str += f"{(self.contrast_lower, self.contrast_upper)},\n"
-        repr_str += "saturation_range="
-        repr_str += f"{(self.saturation_lower, self.saturation_upper)},\n"
-        repr_str += f"hue_delta={self.hue_delta})"
-        return repr_str
+        return (
+            f"{self.__class__.__name__}(brightness_delta={self.brightness_delta}, "
+            f"contrast_range={(self.contrast_lower, self.contrast_upper)}, "
+            f"saturation_range={(self.saturation_lower, self.saturation_upper)}, "
+            f"hue_delta={self.hue_delta})"
+        )

@@ -7,10 +7,11 @@ from mmdet3d.registry import TASK_UTILS
 
 @TASK_UTILS.register_module()
 class LinesL1Cost(object):
-    def __init__(self, weight=1.0, beta=0.0, permute=False):
+    def __init__(self, weight=1.0, beta=0.0, permute=False, coords_dim=2):
         self.weight = weight
         self.permute = permute
         self.beta = beta
+        self.coords_dim = coords_dim
 
     def __call__(self, lines_pred, gt_lines, **kwargs):
         if self.permute:
@@ -22,7 +23,7 @@ class LinesL1Cost(object):
         if self.permute:
             gt_lines = gt_lines.flatten(0, 1)
 
-        num_pts = lines_pred.shape[-1] // 2
+        num_pts = max(lines_pred.shape[-1] // self.coords_dim, 1)
 
         if self.beta > 0:
             lines_pred = lines_pred.unsqueeze(1).repeat(1, len(gt_lines), 1)

@@ -21,12 +21,14 @@ from .detection3d import (
     SparseBox3DRefinementModule,
     SparseBox3DKeyPointsGenerator,
     SparseBox3DEncoder,
+    PVInstancePriorEnhancer,
 )
 from .map import *
 from .motion import *
-
+from .attention import MultiheadFlashAttention
 
 __all__ = [
+    "SparseSenseDataPreprocessor",
     "SparseDrive",
     "SparseSense",
     "SparseDriveHead",
@@ -46,6 +48,7 @@ __all__ = [
     "SparseBox3DRefinementModule",
     "SparseBox3DKeyPointsGenerator",
     "SparseBox3DEncoder",
+    "PVInstancePriorEnhancer",
+    "PerspectiveViewMapAuxHead",
+    "MultiheadFlashAttention",
 ]
-
-from .attention import MultiheadFlashAttention

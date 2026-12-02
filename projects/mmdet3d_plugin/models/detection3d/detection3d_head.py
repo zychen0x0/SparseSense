@@ -21,11 +21,11 @@ class Sparse4DHead(BaseModule):
         self,
         instance_bank: dict,
         anchor_encoder: dict,
-        graph_model: dict,
-        norm_layer: dict,
-        ffn: dict,
-        deformable_model: dict,
-        refine_layer: dict,
+        graph_model: dict = None,
+        norm_layer: dict = None,
+        ffn: dict = None,
+        deformable_model: dict = None,
+        refine_layer: dict = None,
         num_decoder: int = 6,
         num_single_frame_decoder: int = -1,
         temp_graph_model: dict = None,
@@ -33,11 +33,12 @@ class Sparse4DHead(BaseModule):
         loss_reg: dict = None,
         decoder: dict = None,
         sampler: dict = None,
+        pv_prior_enhancer: dict = None,
         gt_cls_key: str = "gt_labels_3d",
         gt_reg_key: str = "gt_bboxes_3d",
         gt_id_key: str = "instance_id",
         with_instance_id: bool = True,
-        task_prefix: str = 'det',
+        task_prefix: str = "det",
         reg_weights: List = None,
         operation_order: Optional[List[str]] = None,
         cls_threshold_to_reg: float = -1,
@@ -74,11 +75,9 @@ class Sparse4DHead(BaseModule):
                 "norm",
                 "refine",
             ] * num_decoder
-            # delete the 'gnn' and 'norm' layers in the first transformer blocks
             operation_order = operation_order[3:]
         self.operation_order = operation_order
 
-        # =========== build modules ===========
         def build(cfg, registry):
             if cfg is None:
                 return None
@@ -90,6 +89,7 @@ class Sparse4DHead(BaseModule):
         self.decoder = build(decoder, TASK_UTILS)
         self.loss_cls = build(loss_cls, MODELS)
         self.loss_reg = build(loss_reg, MODELS)
+        self.pv_prior_enhancer = build(pv_prior_enhancer, MODELS)
         self.op_config_map = {
             "temp_gnn": [temp_graph_model, MODELS],
             "gnn": [graph_model, MODELS],
@@ -166,7 +166,6 @@ class Sparse4DHead(BaseModule):
             feature_maps = [feature_maps]
         batch_size = feature_maps[0].shape[0]
 
-        # ========= get instance info ============
         if (
             self.sampler.dn_metas is not None
             and self.sampler.dn_metas["dn_anchor"].shape[0] != batch_size
@@ -182,10 +181,6 @@ class Sparse4DHead(BaseModule):
             batch_size, metas, dn_metas=self.sampler.dn_metas
         )
 
-        # ========= prepare for denosing training ============
-        # 1. get dn metas: noisy-anchors and corresponding GT
-        # 2. concat learnable instances and noisy instances
-        # 3. get attention mask
         attn_mask = None
         dn_metas = None
         temp_dn_reg_target = None
@@ -242,6 +237,8 @@ class Sparse4DHead(BaseModule):
             )
             attn_mask[:num_free_instance, :num_free_instance] = False
             attn_mask[num_free_instance:, num_free_instance:] = dn_attn_mask
+        else:
+            num_free_instance = instance_feature.shape[1]
 
         anchor_embed = self.anchor_encoder(anchor)
         if temp_anchor is not None:
@@ -249,7 +246,21 @@ class Sparse4DHead(BaseModule):
         else:
             temp_anchor_embed = None
 
-        # =================== forward the layers ====================
+        pv_fg_logits = None
+        if self.pv_prior_enhancer is not None and metas.get("_pv_feat_level0") is not None:
+            enhanced_free, pv_fg_logits = self.pv_prior_enhancer(
+                instance_feature[:, :num_free_instance],
+                anchor_embed[:, :num_free_instance],
+                metas["_pv_feat_level0"],
+                metas,
+            )
+            if dn_metas is not None:
+                instance_feature = torch.cat(
+                    [enhanced_free, instance_feature[:, num_free_instance:]], dim=1
+                )
+            else:
+                instance_feature = enhanced_free
+
         prediction = []
         classification = []
         quality = []
@@ -336,8 +347,9 @@ class Sparse4DHead(BaseModule):
                 raise NotImplementedError(f"{op} is not supported.")
 
         output = {}
+        if pv_fg_logits is not None:
+            output["pv_fg_logits"] = pv_fg_logits
 
-        # split predictions of learnable instances and noisy instances
         if dn_metas is not None:
             dn_classification = [
                 x[:, num_free_instance:] for x in classification
@@ -376,7 +388,6 @@ class Sparse4DHead(BaseModule):
             anchor = anchor[:, :num_free_instance]
             cls = cls[:, :num_free_instance]
 
-            # cache dn_metas for temporal denoising
             self.sampler.cache_dn(
                 dn_instance_feature,
                 dn_anchor,
@@ -394,7 +405,6 @@ class Sparse4DHead(BaseModule):
             }
         )
 
-        # cache current instances for temporal modeling
         self.instance_bank.cache(
             instance_feature, anchor, cls, metas, feature_maps
         )
@@ -407,11 +417,13 @@ class Sparse4DHead(BaseModule):
 
     @force_fp32(apply_to=("model_outs"))
     def loss(self, model_outs, data, feature_maps=None):
-        # ===================== prediction losses ======================
         cls_scores = model_outs["classification"]
         reg_preds = model_outs["prediction"]
         quality = model_outs["quality"]
         output = {}
+        if self.pv_prior_enhancer is not None and "pv_fg_logits" in model_outs:
+            output.update(self.pv_prior_enhancer.loss(model_outs["pv_fg_logits"], data))
+
         for decoder_idx, (cls, reg, qt) in enumerate(
             zip(cls_scores, reg_preds, quality)
         ):
@@ -423,9 +435,7 @@ class Sparse4DHead(BaseModule):
                 data[self.gt_reg_key],
             )
             reg_target = reg_target[..., : len(self.reg_weights)]
-            reg_target_full = reg_target.clone()
             mask = torch.logical_not(torch.all(reg_target == 0, dim=-1))
-            mask_valid = mask.clone()
 
             num_pos = max(
                 reduce_mean(torch.sum(mask).to(dtype=reg.dtype)), 1.0
@@ -469,7 +479,6 @@ class Sparse4DHead(BaseModule):
         if "dn_prediction" not in model_outs:
             return output
 
-        # ===================== denoising losses ======================
         dn_cls_scores = model_outs["dn_classification"]
         dn_reg_preds = model_outs["dn_prediction"]
 

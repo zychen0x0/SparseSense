@@ -23,14 +23,18 @@ class MultiScaleDepthMapGenerator(object):
     def __call__(self, input_dict):
         points = input_dict["points"][..., :3, None]
         gt_depth = []
+        img_shapes = input_dict["img_shape"]
         for i, lidar2img in enumerate(input_dict["lidar2img"]):
-            H, W = input_dict["img_shape"][i][:2]
+            if isinstance(img_shapes, (list, tuple)) and isinstance(img_shapes[0], (list, tuple, np.ndarray)):
+                H, W = img_shapes[i][:2]
+            else:
+                H, W = img_shapes[:2]
 
             pts_2d = (
                 np.squeeze(lidar2img[:3, :3] @ points, axis=-1)
                 + lidar2img[:3, 3]
             )
-            pts_2d[:, :2] /= pts_2d[:, 2:3]
+            pts_2d[:, :2] /= np.where(np.abs(pts_2d[:, 2:3]) > 1e-5, pts_2d[:, 2:3], 1e-5)
             U = np.round(pts_2d[:, 0]).astype(np.int32)
             V = np.round(pts_2d[:, 1]).astype(np.int32)
             depths = pts_2d[:, 2]
@@ -50,9 +54,9 @@ class MultiScaleDepthMapGenerator(object):
             for j, downsample in enumerate(self.downsample):
                 if len(gt_depth) < j + 1:
                     gt_depth.append([])
-                h, w = (int(H / downsample), int(W / downsample))
-                u = np.floor(U / downsample).astype(np.int32)
-                v = np.floor(V / downsample).astype(np.int32)
+                h, w = max(int(H / downsample), 1), max(int(W / downsample), 1)
+                u = np.clip(np.floor(U / downsample).astype(np.int32), 0, w - 1)
+                v = np.clip(np.floor(V / downsample).astype(np.int32), 0, h - 1)
                 depth_map = np.ones([h, w], dtype=np.float32) * -1
                 depth_map[v, u] = depths
                 gt_depth[j].append(depth_map)
@@ -90,9 +94,10 @@ class NuScenesSparse4DAdaptor(object):
             input_dict["instance_id"] = input_dict["instance_inds"]
 
         if "gt_bboxes_3d" in input_dict:
-            input_dict["gt_bboxes_3d"][:, 6] = self.limit_period(
-                input_dict["gt_bboxes_3d"][:, 6], offset=0.5, period=2 * np.pi
-            )
+            if len(input_dict["gt_bboxes_3d"]) > 0:
+                input_dict["gt_bboxes_3d"][:, 6] = self.limit_period(
+                    input_dict["gt_bboxes_3d"][:, 6], offset=0.5, period=2 * np.pi
+                )
             input_dict["gt_bboxes_3d"] = _to_tensor(input_dict["gt_bboxes_3d"]).float()
         if "gt_labels_3d" in input_dict:
             input_dict["gt_labels_3d"] = _to_tensor(input_dict["gt_labels_3d"]).long()
@@ -201,8 +206,10 @@ class CircleObjectRangeFilter(object):
     def __call__(self, input_dict):
         gt_bboxes_3d = input_dict["gt_bboxes_3d"]
         gt_labels_3d = input_dict["gt_labels_3d"]
+        if len(gt_bboxes_3d) == 0:
+            return input_dict
         dist = np.sqrt(np.sum(gt_bboxes_3d[:, :2] ** 2, axis=-1))
-        mask = np.array([False] * len(dist))
+        mask = np.zeros(len(dist), dtype=bool)
         for label_idx, dist_thred in enumerate(self.class_dist_thred):
             mask = np.logical_or(
                 mask,

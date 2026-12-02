@@ -24,7 +24,7 @@ def _build_model(cfg):
 
 @MODELS.register_module()
 class SparseDrive(BaseModel):
-    """MMEngine Multimodal Sparse Instance Perception & Motion Prediction Model."""
+    """MMEngine Multimodal True-3D Sparse Instance Perception & Motion Prediction Model."""
 
     def __init__(
         self,
@@ -99,6 +99,8 @@ class SparseDrive(BaseModel):
             feature_maps[i] = torch.reshape(
                 feat, (bs, num_cams) + feat.shape[1:]
             )
+        if metas is not None and len(feature_maps) > 0:
+            metas["_pv_feat_level0"] = feature_maps[0]
         if return_depth and self.depth_branch is not None:
             depths = self.depth_branch(
                 feature_maps, metas.get("focal") if metas is not None else None

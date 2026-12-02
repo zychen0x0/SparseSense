@@ -7,7 +7,11 @@
 #include <cstdint>
 #include <limits>
 
+#if __has_include(<THC/THCAtomics.cuh>)
 #include <THC/THCAtomics.cuh>
+#else
+#include <ATen/cuda/Atomic.cuh>
+#endif
 
 #include <iostream>
 #include <stdlib.h>

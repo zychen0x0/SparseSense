@@ -9,11 +9,12 @@ from mmdet3d.registry import MODELS
 
 @MODELS.register_module()
 class SparseDriveHead(BaseModule):
-    """Unified multi-task sparse head for 3D det/track, online mapping, and motion.
+    """Unified multi-task sparse head for 3D det/track, True-3D online mapping, and 3D motion.
 
-    Supports disabling downstream planning cleanly via ``task_config['use_planning']=False``
-    (or ``with_motion=True, use_planning=False``), ensuring zero planning parameters and
-    zero runtime overhead while preserving backward compatibility with SparseDrive configs.
+    Supports:
+      - ``use_planning=False`` (zero planning / Ego Query / DPO parameters or runtime cost);
+      - Optional training-only ``pv_seg_head`` (Perspective-View 2D map auxiliary supervision
+        with 6-DoF + LiDAR Z-Buffer occlusion filtering, zero inference overhead).
     """
 
     def __init__(
@@ -23,6 +24,7 @@ class SparseDriveHead(BaseModule):
         map_head=None,
         motion_plan_head=None,
         motion_head=None,
+        pv_seg_head=None,
         init_cfg=None,
         **kwargs,
     ):
@@ -47,6 +49,10 @@ class SparseDriveHead(BaseModule):
         if self.with_map:
             assert map_head is not None
             self.map_head = MODELS.build(map_head)
+        if pv_seg_head is not None and self.with_map:
+            self.pv_seg_head = MODELS.build(pv_seg_head)
+        else:
+            self.pv_seg_head = None
         if self.with_motion:
             motion_cfg = motion_head if motion_head is not None else motion_plan_head
             assert motion_cfg is not None, (
@@ -62,6 +68,8 @@ class SparseDriveHead(BaseModule):
             self.det_head.init_weights()
         if self.with_map:
             self.map_head.init_weights()
+        if self.pv_seg_head is not None:
+            self.pv_seg_head.init_weights()
         if self.with_motion:
             self.motion_plan_head.init_weights()
 
@@ -106,6 +114,8 @@ class SparseDriveHead(BaseModule):
         if self.with_map:
             loss_map = self.map_head.loss(map_output, data)
             losses.update(loss_map)
+            if self.pv_seg_head is not None and data.get("_pv_feat_level0") is not None:
+                losses.update(self.pv_seg_head.loss(data["_pv_feat_level0"], data))
 
         if self.with_motion:
             motion_loss_cache = dict(

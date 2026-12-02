@@ -94,11 +94,14 @@ class MotionPlanningRefinementModule(BaseModule):
 
 @MODELS.register_module()
 class AgentMapSpatialCrossAttention(BaseModule):
-    """Agent-to-Map cross-attention with explicit pairwise geometric & heading bias.
+    """Agent-to-Map cross-attention with 2D/3D road grade & overpass-layer geometric bias.
 
-    Encodes relative agent-centric coordinates to map polyline start/mid/end control
-    points, log Euclidean distance, and agent-to-lane heading alignment into per-head
-    attention biases so motion queries attend to topologically relevant road elements.
+    - When ``map_coords_dim == 2``: encodes 10D planar agent-centric geometry & heading alignment.
+    - When ``map_coords_dim == 3`` (Argoverse 2 True-3D): encodes 13D 3D geometry adding:
+        (11) signed vertical height offset ``(z_map - z_agent_tire) / 3.0``;
+        (12) vertical layer separation ``log1p(|z_map - z_agent_tire|)`` (suppressing cross-layer
+             attention between overpass bridge decks and underpass streets!);
+        (13) longitudinal road grade ``sin_grade = (z_end - z_start) / L_3d``.
     """
 
     supports_spatial_anchors = True
@@ -110,6 +113,7 @@ class AgentMapSpatialCrossAttention(BaseModule):
         dropout=0.1,
         batch_first=True,
         num_map_sample=20,
+        map_coords_dim=2,
         spatial_scale=20.0,
         init_cfg=None,
     ):
@@ -120,6 +124,7 @@ class AgentMapSpatialCrossAttention(BaseModule):
         self.head_dim = embed_dims // num_heads
         self.batch_first = batch_first
         self.num_map_sample = num_map_sample
+        self.map_coords_dim = map_coords_dim
         self.spatial_scale = float(spatial_scale)
 
         self.q_proj = Linear(embed_dims, embed_dims)
@@ -129,11 +134,9 @@ class AgentMapSpatialCrossAttention(BaseModule):
         self.attn_drop = nn.Dropout(dropout)
         self.proj_drop = nn.Dropout(dropout)
 
-        # Pairwise geometric descriptors (10 dims):
-        # local (dx, dy) to start/mid/end (6) + log1p min dist (1) +
-        # agent->map dir cosine/sine (2) + polyline length (1)
+        in_geom_dims = 13 if self.map_coords_dim == 3 else 10
         self.rel_bias_mlp = nn.Sequential(
-            Linear(10, embed_dims // 2),
+            Linear(in_geom_dims, embed_dims // 2),
             nn.ReLU(inplace=True),
             Linear(embed_dims // 2, num_heads),
         )
@@ -151,17 +154,18 @@ class AgentMapSpatialCrossAttention(BaseModule):
     ) -> torch.Tensor:
         bs, n_a = agent_anchors.shape[:2]
         n_m = map_anchors.shape[1]
-        pts = map_anchors.reshape(bs, n_m, self.num_map_sample, 2)
-        p_start = pts[:, :, 0, :]
-        p_mid = pts[:, :, self.num_map_sample // 2, :]
-        p_end = pts[:, :, -1, :]
+        c_dim = map_anchors.shape[-1] // self.num_map_sample
+        pts = map_anchors.reshape(bs, n_m, self.num_map_sample, c_dim)
+        p_start = pts[:, :, 0, :2]
+        p_mid = pts[:, :, self.num_map_sample // 2, :2]
+        p_end = pts[:, :, -1, :2]
 
-        a_xy = agent_anchors[:, :, :2]  # (B, N_a, 2)
+        a_xy = agent_anchors[:, :, :2]
         sin_y = agent_anchors[:, :, SIN_YAW]
         cos_y = agent_anchors[:, :, COS_YAW]
 
         def to_agent_frame(target_xy):
-            diff = target_xy[:, None, :, :] - a_xy[:, :, None, :]  # (B, N_a, N_m, 2)
+            diff = target_xy[:, None, :, :] - a_xy[:, :, None, :]
             dx, dy = diff[..., 0], diff[..., 1]
             c = cos_y[:, :, None]
             s = sin_y[:, :, None]
@@ -176,17 +180,35 @@ class AgentMapSpatialCrossAttention(BaseModule):
         min_dist = torch.minimum(d_s, torch.minimum(d_m, d_e))
         log_dist = torch.log1p(min_dist) / 4.0
 
-        seg = p_end - p_start  # (B, N_m, 2)
+        seg = p_end - p_start
         seg_len = torch.linalg.norm(seg, dim=-1, keepdim=True).clamp(min=1e-4)
-        u_map = seg / seg_len  # (B, N_m, 2)
+        u_map = seg / seg_len
         cos_align = cos_y[:, :, None] * u_map[:, None, :, 0] + sin_y[:, :, None] * u_map[:, None, :, 1]
         sin_align = cos_y[:, :, None] * u_map[:, None, :, 1] - sin_y[:, :, None] * u_map[:, None, :, 0]
         norm_len = (seg_len.squeeze(-1) / self.spatial_scale)[:, None, :].expand(bs, n_a, n_m)
 
-        geom = torch.stack(
-            [sx, sy, mx, my, ex, ey, log_dist, cos_align, sin_align, norm_len], dim=-1
-        )
-        # (B, N_a, N_m, H) -> (B, H, N_a, N_m)
+        feats = [sx, sy, mx, my, ex, ey, log_dist, cos_align, sin_align, norm_len]
+
+        if self.map_coords_dim == 3:
+            if c_dim >= 3:
+                z_start = pts[:, :, 0, 2]
+                z_mid = pts[:, :, self.num_map_sample // 2, 2]
+                z_end = pts[:, :, -1, 2]
+            else:
+                z_start = pts.new_zeros((bs, n_m))
+                z_mid = z_start
+                z_end = z_start
+            # Agent bottom tire elevation = z_center - 0.5 * exp(log_H)
+            a_h = agent_anchors[:, :, H].clamp(-3.0, 3.0).exp()
+            a_z_bot = agent_anchors[:, :, Z] - 0.5 * a_h  # (B, N_a)
+            dz = z_mid[:, None, :] - a_z_bot[:, :, None]  # (B, N_a, N_m)
+            dz_norm = (dz / 3.0).clamp(-4.0, 4.0)
+            layer_sep = torch.log1p(dz.abs()) / 2.0
+            seg_3d_len = torch.sqrt(seg_len.squeeze(-1) ** 2 + (z_end - z_start) ** 2 + 1e-4)
+            sin_grade = ((z_end - z_start) / seg_3d_len.clamp(min=0.5))[:, None, :].expand(bs, n_a, n_m)
+            feats.extend([dz_norm, layer_sep, sin_grade])
+
+        geom = torch.stack(feats, dim=-1)
         bias = self.rel_bias_mlp(geom.to(dtype=self.rel_bias_mlp[0].weight.dtype))
         return bias.permute(0, 3, 1, 2)
 
@@ -227,11 +249,8 @@ class AgentMapSpatialCrossAttention(BaseModule):
         k = self.k_proj(k_in).view(bs, n_k, self.num_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(value).view(bs, n_k, self.num_heads, self.head_dim).transpose(1, 2)
 
-        scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * (
-            self.head_dim ** -0.5
-        )
+        scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * (self.head_dim ** -0.5)
         if agent_anchors is not None and map_anchors is not None:
-            # Handle optional ego token if planning is enabled
             n_a = agent_anchors.shape[1]
             bias = self._compute_spatial_bias(agent_anchors, map_anchors).float()
             if n_q == n_a:

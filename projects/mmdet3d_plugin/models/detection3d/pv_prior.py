@@ -1,0 +1,185 @@
+"""MV2DFusion / Far3D Inspired Perspective-View 2D Foreground Prior Query Enhancer.
+
+Extracts Top-K high-confidence 2D foreground semantic tokens across surround-view FPN feature maps,
+embeds their 3D camera-ray directions in the ego-LiDAR coordinate frame, and injects them into 3D
+dynamic object queries via gated cross-attention, with auxiliary 2D foreground focal supervision.
+"""
+
+from typing import Dict, Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from mmcv.cnn import Linear
+from mmengine.model import BaseModule, bias_init_with_prob, xavier_init
+from mmdet3d.registry import MODELS
+
+
+@MODELS.register_module()
+class PVInstancePriorEnhancer(BaseModule):
+    def __init__(
+        self,
+        embed_dims: int = 256,
+        num_heads: int = 8,
+        topk_tokens: int = 96,
+        loss_weight: float = 0.5,
+        dropout: float = 0.1,
+        init_cfg: Optional[dict] = None,
+    ):
+        super().__init__(init_cfg=init_cfg)
+        self.embed_dims = embed_dims
+        self.num_heads = num_heads
+        self.topk_tokens = int(topk_tokens)
+        self.loss_weight = float(loss_weight)
+
+        self.fg_head = nn.Sequential(
+            nn.Conv2d(embed_dims, embed_dims // 2, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(embed_dims // 2),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(embed_dims // 2, 1, kernel_size=1),
+        )
+        # 6D Plucker-like ray embedding: camera origin (tx, ty, tz) + unit ray direction (rx, ry, rz) in LiDAR frame
+        self.ray_pos_mlp = nn.Sequential(
+            Linear(6, embed_dims // 2),
+            nn.LayerNorm(embed_dims // 2),
+            nn.ReLU(inplace=True),
+            Linear(embed_dims // 2, embed_dims),
+        )
+        self.cross_attn = nn.MultiheadAttention(
+            embed_dims, num_heads=num_heads, dropout=dropout, batch_first=True
+        )
+        self.gate_fc = nn.Sequential(
+            Linear(embed_dims * 2, embed_dims),
+            nn.Sigmoid(),
+        )
+        self.norm = nn.LayerNorm(embed_dims)
+
+    def init_weights(self):
+        nn.init.constant_(self.fg_head[-1].bias, bias_init_with_prob(0.05))
+        xavier_init(self.gate_fc[0], distribution="uniform", bias=0.0)
+
+    def _compute_ray_embeddings(
+        self,
+        u_px: torch.Tensor,
+        v_px: torch.Tensor,
+        cam_idx: torch.Tensor,
+        metas: dict,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Compute 6D camera ray (origin + unit direction in LiDAR frame) for selected Top-K 2D tokens."""
+        bs, k = u_px.shape
+        proj = metas.get("projection_mat")
+        if proj is None:
+            return torch.zeros((bs, k, self.embed_dims), device=u_px.device, dtype=dtype)
+
+        # Invert 4x4 projection_mat safely in float32 on CPU/GPU
+        P = proj.float()  # (B, N_cam, 4, 4)
+        eye_pad = torch.eye(4, device=P.device, dtype=torch.float32).expand_as(P).clone()
+        eye_pad[..., :3, :] = P[..., :3, :]
+        P_inv = torch.linalg.pinv(eye_pad)  # (B, N_cam, 4, 4)
+
+        b_arange = torch.arange(bs, device=u_px.device)[:, None].expand(bs, k)
+        P_inv_sel = P_inv[b_arange, cam_idx]  # (B, K, 4, 4)
+
+        ones = torch.ones_like(u_px, dtype=torch.float32)
+        # Two depths z1 = 1m, z2 = 10m along pixel ray [u*z, v*z, z, 1]^T
+        p1_img = torch.stack([u_px * 1.0, v_px * 1.0, ones * 1.0, ones], dim=-1).unsqueeze(-1)
+        p2_img = torch.stack([u_px * 10.0, v_px * 10.0, ones * 10.0, ones], dim=-1).unsqueeze(-1)
+        p1_lid = (P_inv_sel @ p1_img).squeeze(-1)[..., :3]
+        p2_lid = (P_inv_sel @ p2_img).squeeze(-1)[..., :3]
+
+        ray_dir = F.normalize(p2_lid - p1_lid, dim=-1, eps=1e-5)
+        cam_orig = (p1_lid / 10.0).clamp(-5.0, 5.0)
+        ray_6d = torch.cat([cam_orig, ray_dir], dim=-1).to(dtype=dtype)
+        return self.ray_pos_mlp(ray_6d)
+
+    def forward(
+        self,
+        instance_feature: torch.Tensor,
+        anchor_embed: torch.Tensor,
+        pv_feat_level0: torch.Tensor,
+        metas: dict,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        bs, n_cam, c, hf, wf = pv_feat_level0.shape
+        fg_logits = self.fg_head(pv_feat_level0.reshape(bs * n_cam, c, hf, wf)).reshape(
+            bs, n_cam, 1, hf, wf
+        )
+        scores_flat = fg_logits.sigmoid().reshape(bs, n_cam * hf * wf)
+        feats_flat = pv_feat_level0.permute(0, 1, 3, 4, 2).reshape(bs, n_cam * hf * wf, c)
+
+        k = min(self.topk_tokens, scores_flat.shape[1])
+        top_scores, top_idx = torch.topk(scores_flat, k=k, dim=1)
+        idx_exp = top_idx.unsqueeze(-1).expand(bs, k, c)
+        kv_tokens = torch.gather(feats_flat, dim=1, index=idx_exp) * top_scores.unsqueeze(-1)
+
+        cam_idx = top_idx // (hf * wf)
+        rem = top_idx % (hf * wf)
+        vf = (rem // wf).float() + 0.5
+        uf = (rem % wf).float() + 0.5
+        img_wh = metas.get("image_wh")
+        if img_wh is not None:
+            b_ar = torch.arange(bs, device=top_idx.device)[:, None].expand(bs, k)
+            wh_sel = img_wh[b_ar, cam_idx].float()
+            u_px = uf * (wh_sel[..., 0] / float(wf))
+            v_px = vf * (wh_sel[..., 1] / float(hf))
+        else:
+            u_px, v_px = uf * 4.0, vf * 4.0
+
+        ray_pos = self._compute_ray_embeddings(u_px, v_px, cam_idx, metas, dtype=kv_tokens.dtype)
+        q_in = instance_feature + anchor_embed
+        kv_in = kv_tokens + ray_pos
+        attn_out, _ = self.cross_attn(query=q_in, key=kv_in, value=kv_tokens)
+        gate = self.gate_fc(torch.cat([instance_feature, attn_out], dim=-1))
+        enhanced = self.norm(instance_feature + gate * attn_out)
+        return enhanced, fg_logits
+
+    def loss(self, fg_logits: torch.Tensor, data: dict) -> Dict[str, torch.Tensor]:
+        bs, n_cam, _, hf, wf = fg_logits.shape
+        logits = fg_logits.float()
+        targets = torch.zeros_like(logits)
+        proj = data.get("projection_mat")
+        img_wh = data.get("image_wh")
+        gt_boxes_list = data.get("gt_bboxes_3d")
+
+        if proj is not None and img_wh is not None and gt_boxes_list is not None:
+            with torch.no_grad():
+                gy, gx = torch.meshgrid(
+                    torch.arange(hf, device=logits.device, dtype=torch.float32),
+                    torch.arange(wf, device=logits.device, dtype=torch.float32),
+                    indexing="ij",
+                )
+                for b in range(bs):
+                    boxes = gt_boxes_list[b]
+                    if len(boxes) == 0:
+                        continue
+                    centers = torch.cat(
+                        [boxes[:, :3].to(logits.device).float(), torch.ones((len(boxes), 1), device=logits.device)],
+                        dim=-1,
+                    )  # (N_b, 4)
+                    dims_max = boxes[:, 3:6].to(logits.device).float().max(dim=-1).values
+                    for cam_i in range(n_cam):
+                        P = proj[b, cam_i].float()
+                        cp = centers @ P[:3, :].T  # (N_b, 3)
+                        cz = cp[:, 2]
+                        valid = (cz > 0.8) & (cz < 60.0)
+                        if not valid.any():
+                            continue
+                        W_im = img_wh[b, cam_i, 0].float().clamp(min=1.0)
+                        H_im = img_wh[b, cam_i, 1].float().clamp(min=1.0)
+                        cu = cp[valid, 0] / cz[valid] * (wf / W_im)
+                        cv = cp[valid, 1] / cz[valid] * (hf / H_im)
+                        in_f = (cu >= 0) & (cu < wf) & (cv >= 0) & (cv < hf)
+                        if not in_f.any():
+                            continue
+                        cu, cv, cz_v, d_v = cu[in_f], cv[in_f], cz[valid][in_f], dims_max[valid][in_f]
+                        sigma = ((d_v * wf / (cz_v * 4.0)).clamp(min=1.2, max=5.0))[:, None, None]
+                        dist2 = (gx[None] - cu[:, None, None]) ** 2 + (gy[None] - cv[:, None, None]) ** 2
+                        g_map = torch.exp(-dist2 / (2.0 * sigma * sigma)).max(dim=0).values
+                        targets[b, cam_i, 0] = g_map
+
+        probs = torch.sigmoid(logits)
+        ce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+        p_t = probs * targets + (1.0 - probs) * (1.0 - targets)
+        alpha_t = 0.25 * targets + 0.75 * (1.0 - targets)
+        focal = (alpha_t * ((1.0 - p_t) ** 2.0) * ce).mean()
+        return {"loss_det_pv_prior": focal * self.loss_weight}
