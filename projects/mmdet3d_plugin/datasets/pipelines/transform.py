@@ -21,7 +21,13 @@ class MultiScaleDepthMapGenerator(object):
         self.max_depth = max_depth
 
     def __call__(self, input_dict):
-        points = input_dict["points"][..., :3, None]
+        raw_pts = input_dict["points"]
+        if raw_pts.shape[-1] >= 5:
+            # Project ONLY current-frame (dt == 0) LiDAR points onto t=0 camera images to avoid moving-object trails!
+            kf_mask = np.abs(raw_pts[:, 4]) < 1e-3
+            if np.any(kf_mask):
+                raw_pts = raw_pts[kf_mask]
+        points = raw_pts[..., :3, None]
         gt_depth = []
         img_shapes = input_dict["img_shape"]
         for i, lidar2img in enumerate(input_dict["lidar2img"]):

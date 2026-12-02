@@ -55,8 +55,9 @@ class DynamicPillarVFE(BaseModule):
         self.voxel_size = list(voxel_size)
         self.point_cloud_range = list(point_cloud_range)
         self.in_channels = in_channels
-        # Augmented point dims: raw in_channels + (dx_mean, dy_mean, dz_mean, dx_center, dy_center)
-        pfn_in_dims = in_channels + 5
+        self.has_time_lag = in_channels >= 5
+        # Augmented point dims: raw in_channels + (dx_mean, dy_mean, dz_mean, dx_center, dy_center) [+ keyframe freshness]
+        pfn_in_dims = in_channels + (6 if self.has_time_lag else 5)
         self.grid_w = int(
             round((self.point_cloud_range[3] - self.point_cloud_range[0]) / self.voxel_size[0])
         )
@@ -126,9 +127,18 @@ class DynamicPillarVFE(BaseModule):
         )
         num_pillars = unique_keys.shape[0]
 
-        xyz_sum = torch.zeros((num_pillars, 3), device=device, dtype=torch.float32)
-        xyz_sum.index_add_(0, inverse_idx, pts_cat[:, :3])
-        xyz_mean = xyz_sum / counts.unsqueeze(-1).float()
+        if self.has_time_lag:
+            # Weight cluster centroid toward t=0 keyframe points so moving-object trails do not drag box centers!
+            freshness = torch.exp(-5.0 * pts_cat[:, 4].abs()).clamp(min=0.05)
+            w_xyz_sum = torch.zeros((num_pillars, 3), device=device, dtype=torch.float32)
+            w_sum = torch.zeros((num_pillars,), device=device, dtype=torch.float32)
+            w_xyz_sum.index_add_(0, inverse_idx, pts_cat[:, :3] * freshness.unsqueeze(-1))
+            w_sum.index_add_(0, inverse_idx, freshness)
+            xyz_mean = w_xyz_sum / w_sum.unsqueeze(-1).clamp(min=1e-4)
+        else:
+            xyz_sum = torch.zeros((num_pillars, 3), device=device, dtype=torch.float32)
+            xyz_sum.index_add_(0, inverse_idx, pts_cat[:, :3])
+            xyz_mean = xyz_sum / counts.unsqueeze(-1).float()
         f_cluster = pts_cat[:, :3] - xyz_mean[inverse_idx]
 
         # Recover pillar (iy, ix) centers
@@ -142,15 +152,17 @@ class DynamicPillarVFE(BaseModule):
         f_center_x = pts_cat[:, 0] - center_x[inverse_idx]
         f_center_y = pts_cat[:, 1] - center_y[inverse_idx]
 
-        # Scale raw intensity gently for numerical stability in FP16
+        # Scale raw intensity & relative time lag gently for numerical stability in FP16/BF16
         pts_norm = pts_cat.clone()
         if self.in_channels >= 4:
             pts_norm[:, 3] = torch.clamp(pts_norm[:, 3] / 255.0, 0.0, 1.0)
+        if self.has_time_lag:
+            pts_norm[:, 4] = torch.clamp(pts_cat[:, 4] / 0.5, -1.0, 1.0)
+            feat_list = [pts_norm, freshness.unsqueeze(-1), f_cluster, f_center_x.unsqueeze(-1), f_center_y.unsqueeze(-1)]
+        else:
+            feat_list = [pts_norm, f_cluster, f_center_x.unsqueeze(-1), f_center_y.unsqueeze(-1)]
 
-        features = torch.cat(
-            [pts_norm, f_cluster, f_center_x.unsqueeze(-1), f_center_y.unsqueeze(-1)],
-            dim=-1,
-        ).to(dtype=out_dtype)
+        features = torch.cat(feat_list, dim=-1).to(dtype=out_dtype)
         for pfn in self.pfn_layers:
             features = pfn(features, inverse_idx, num_pillars)
 

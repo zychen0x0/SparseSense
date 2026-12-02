@@ -93,7 +93,13 @@ class PerspectiveViewMapAuxHead(BaseModule):
 
             lidar_xyz = None
             if points_list is not None and b < len(points_list) and len(points_list[b]) > 0:
-                lidar_xyz = points_list[b][:, :3].detach().cpu().numpy()
+                pts_b = points_list[b]
+                if pts_b.shape[-1] >= 5:
+                    # Build occlusion Z-Buffer strictly from t=0 keyframe LiDAR sweep to avoid dynamic ghosting!
+                    kf_m = pts_b[:, 4].abs() < 1e-3
+                    if kf_m.any():
+                        pts_b = pts_b[kf_m]
+                lidar_xyz = pts_b[:, :3].detach().cpu().numpy()
                 if len(lidar_xyz) > 12000:
                     lidar_xyz = lidar_xyz[:: max(1, len(lidar_xyz) // 12000)]
 
