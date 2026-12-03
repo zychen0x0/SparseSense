@@ -63,7 +63,7 @@ model = dict(
     use_deformable_func=use_deformable_func,
     use_lidar=True,
     img_backbone=dict(
-        type="ResNet",
+        type="mmdet.ResNet",
         depth=50,
         num_stages=4,
         frozen_stages=-1,
@@ -75,7 +75,7 @@ model = dict(
         init_cfg=dict(type="Pretrained", checkpoint="ckpt/resnet50-19c8e357.pth"),
     ),
     img_neck=dict(
-        type="FPN",
+        type="mmdet.FPN",
         num_outs=num_levels,
         start_level=0,
         out_channels=embed_dims,

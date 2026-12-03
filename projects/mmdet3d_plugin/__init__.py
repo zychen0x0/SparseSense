@@ -18,6 +18,8 @@ if DefaultScope.get_current_instance() is None:
     init_default_scope("mmdet3d")
 
 # Pre-populate upstream OpenMMLab 2.0 registries before plugin `force=True` registrations
+import mmdet.models  # noqa: E402,F401
+
 for _reg in (MODELS, DATASETS, TRANSFORMS, METRICS, TASK_UTILS, DATA_SAMPLERS):
     _reg.import_from_location()
 
