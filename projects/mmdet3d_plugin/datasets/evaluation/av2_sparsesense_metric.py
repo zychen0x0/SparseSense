@@ -69,10 +69,12 @@ class AV2SparseSenseMetric(BaseMetric):
         det_thresholds: Sequence[float] = (0.5, 1.0, 2.0, 4.0),
         classes: Sequence[str] = AV2_CLASSES,
         map_classes: Sequence[str] = AV2_MAP_CLASSES,
+        work_dir: Optional[str] = None,
         collect_device: str = "cpu",
         prefix: Optional[str] = None,
     ):
         super().__init__(collect_device=collect_device, prefix=prefix)
+        self.work_dir = work_dir
         self.ann_file = ann_file
         self.with_det = with_det
         self.with_track = with_track
@@ -149,16 +151,17 @@ class AV2SparseSenseMetric(BaseMetric):
             total_gt = 0
             for f_i, (rec, info) in enumerate(paired):
                 raw_gts = info["map_annos"].get(cls_id, info["map_annos"].get(str(cls_id), []))
-                gts_3d = [_resample_polyline_3d(g, 40) for g in raw_gts if len(g) >= 2]
-                gt_by_frame.append(gts_3d)
-                total_gt += len(gts_3d)
+                gts_list = [_resample_polyline_3d(g, 40) for g in raw_gts if len(g) >= 2]
+                gts_arr = np.asarray(gts_list, dtype=np.float32) if gts_list else np.zeros((0, 40, 3), dtype=np.float32)
+                gt_by_frame.append(gts_arr)
+                total_gt += len(gts_arr)
 
                 for v_idx, lbl in enumerate(rec.get("map_labels", [])):
                     if int(lbl) == cls_id and v_idx < len(rec["vectors"]):
                         vec = rec["vectors"][v_idx]
                         if len(vec) >= 2:
                             preds_flat.append(
-                                (float(rec["map_scores"][v_idx]), f_i, _resample_polyline_3d(vec, 40))
+                                (float(rec["map_scores"][v_idx]), f_i, _resample_polyline_3d(vec, 40).astype(np.float32))
                             )
 
             preds_flat.sort(key=lambda x: x[0], reverse=True)
@@ -171,14 +174,14 @@ class AV2SparseSenseMetric(BaseMetric):
                 fp = np.zeros(len(preds_flat), dtype=np.float64)
                 for p_i, (_, f_i, p_pts) in enumerate(preds_flat):
                     gts_f = gt_by_frame[f_i]
-                    best_d, best_g = np.inf, -1
-                    for g_i, g_pts in enumerate(gts_f):
-                        if matched[f_i][g_i]:
-                            continue
-                        d = _chamfer_distance_3d(p_pts, g_pts)
-                        if d < best_d:
-                            best_d, best_g = d, g_i
-                    if best_g >= 0 and best_d <= thr:
+                    if len(gts_f) == 0 or matched[f_i].all():
+                        fp[p_i] = 1.0
+                        continue
+                    dist_mat = np.linalg.norm(gts_f[:, :, None, :] - p_pts[None, None, :, :], axis=-1)
+                    chamfers = 0.5 * (dist_mat.min(axis=2).mean(axis=1) + dist_mat.min(axis=1).mean(axis=1))
+                    chamfers[matched[f_i]] = np.inf
+                    best_g = int(np.argmin(chamfers))
+                    if chamfers[best_g] <= thr:
                         matched[f_i][best_g] = True
                         tp[p_i] = 1.0
                     else:
