@@ -107,14 +107,43 @@ def _resample_3d(pts: np.ndarray, n: int = 20) -> np.ndarray:
     return out.astype(np.float32)
 
 
+def _sanitize_3d_polyline(pts: np.ndarray, fallback_z: float = 0.0, min_pts: int = 2) -> Optional[np.ndarray]:
+    """Clean rare NaN/Inf vertices in AV2 `log_map_archive_*.json` without losing valid 3D elevation."""
+    arr = np.asarray(pts, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] < 2 or len(arr) < min_pts:
+        return None
+    if arr.shape[1] == 2:
+        arr = np.column_stack([arr, np.full(len(arr), fallback_z, dtype=np.float64)])
+    else:
+        arr = arr[:, :3].copy()
+    xy_ok = np.isfinite(arr[:, :2]).all(axis=-1)
+    if not np.all(xy_ok):
+        arr = arr[xy_ok]
+    if len(arr) < min_pts:
+        return None
+    z_ok = np.isfinite(arr[:, 2])
+    if not np.all(z_ok):
+        if np.any(z_ok):
+            s = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(arr[:, :2], axis=0), axis=-1))])
+            arr[:, 2] = np.interp(s, s[z_ok], arr[z_ok, 2])
+        else:
+            arr[:, 2] = fallback_z
+    return arr
+
+
 def _clip_polyline_3d_to_roi(
     xyz_ss: np.ndarray, roi_size: Tuple[float, float, float] = (30.0, 60.0, 12.0)
 ) -> List[np.ndarray]:
     """Densify gently and split 3D polyline into contiguous in-ROI segments `[-rx/2, rx/2] x [-ry/2, ry/2]`."""
+    finite_m = np.isfinite(xyz_ss[:, :3]).all(axis=-1)
+    if not np.all(finite_m):
+        xyz_ss = xyz_ss[finite_m]
     if len(xyz_ss) < 2:
         return []
     # Densify at 0.5m step so ROI boundary clipping is clean in 3D without losing elevation Z!
     seg_len = float(np.linalg.norm(np.diff(xyz_ss[:, :2], axis=0), axis=-1).sum())
+    if not np.isfinite(seg_len) or seg_len < 1e-4:
+        return []
     n_dense = max(len(xyz_ss), int(np.ceil(seg_len / 0.5)) + 1)
     dense = _resample_3d(xyz_ss, min(n_dense, 400))
 
@@ -228,16 +257,17 @@ def convert_single_scenario(
         else "AV2"
     )
     avm = ArgoverseStaticMap.from_json(map_files[0])
+    fallback_city_z = float(np.nanmedian(pose_mats[:, 2, 3])) if len(pose_mats) > 0 else 0.0
     city_map_3d: Dict[int, List[np.ndarray]] = {0: [], 1: [], 2: []}
     for pc in avm.get_scenario_ped_crossings():
-        poly = np.asarray(pc.polygon, dtype=np.float64)
-        if len(poly) >= 3:
+        poly = _sanitize_3d_polyline(pc.polygon, fallback_z=fallback_city_z, min_pts=3)
+        if poly is not None:
             if np.linalg.norm(poly[0] - poly[-1]) > 0.05:
                 poly = np.vstack([poly, poly[0:1]])
             city_map_3d[0].append(poly)
     for da in avm.get_scenario_vector_drivable_areas():
-        b = np.asarray(da.xyz, dtype=np.float64)
-        if len(b) >= 2:
+        b = _sanitize_3d_polyline(da.xyz, fallback_z=fallback_city_z, min_pts=2)
+        if b is not None:
             city_map_3d[2].append(b)
     for ls in avm.get_scenario_lane_segments():
         if ls.is_intersection:
@@ -249,8 +279,8 @@ def convert_single_scenario(
             mtype = str(mtype_obj)
             if "NONE" in mtype or "UNKNOWN" in mtype:
                 continue
-            xyz = np.asarray(bnd.xyz, dtype=np.float64)
-            if len(xyz) >= 2:
+            xyz = _sanitize_3d_polyline(bnd.xyz, fallback_z=fallback_city_z, min_pts=2)
+            if xyz is not None:
                 city_map_3d[1].append(xyz)
 
     lidar_files = sorted((scene_dir / "sensors" / "lidar").glob("*.feather"), key=lambda p: int(p.stem))
@@ -278,10 +308,14 @@ def convert_single_scenario(
                 global_track_map[uid] = id_base + len(global_track_map) + 1
             T_c_e = get_city_SE3_ego(ts)
             pos_av2 = np.array([adf["tx_m"][i], adf["ty_m"][i], adf["tz_m"][i]], dtype=np.float64)
+            if not np.all(np.isfinite(pos_av2)):
+                continue
             pos_city = T_c_e[:3, :3] @ pos_av2 + T_c_e[:3, 3]
             yaw_av2 = float(
                 Rotation.from_quat([adf["qx"][i], adf["qy"][i], adf["qz"][i], adf["qw"][i]]).as_euler("zyx")[0]
             )
+            raw_npts = adf["num_interior_pts"][i]
+            npts_i = int(raw_npts) if (raw_npts is not None and np.isfinite(raw_npts)) else 0
             annos_by_ts.setdefault(ts, []).append(
                 {
                     "uid": uid,
@@ -291,7 +325,7 @@ def convert_single_scenario(
                     "pos_city": pos_city,
                     "lwh": (float(adf["length_m"][i]), float(adf["width_m"][i]), float(adf["height_m"][i])),
                     "yaw_av2": yaw_av2,
-                    "num_pts": int(adf["num_interior_pts"][i]),
+                    "num_pts": npts_i,
                 }
             )
             raw_tracks.setdefault(uid, []).append((ts, pos_city))
