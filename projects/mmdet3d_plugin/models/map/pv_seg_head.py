@@ -6,10 +6,8 @@ projection matrices, filters occluded road lines behind foreground 3D GT boxes &
 during training with ZERO inference latency overhead.
 """
 
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
-import cv2
-import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -114,8 +112,8 @@ class PerspectiveViewMapAuxHead(BaseModule):
                 if len(xyz) > 0:
                     lp = torch.einsum("cij,mj->cmi", P[:, :3, :3], xyz) + P[:, None, :3, 3]
                     lz = lp[..., 2]
-                    lu = (lp[..., 0] / lz.clamp(min=1e-3) * sx[:, None]).long()
-                    lv = (lp[..., 1] / lz.clamp(min=1e-3) * sy[:, None]).long()
+                    lu = (lp[..., 0] / lz.clamp(min=1e-3) * sx[:, None]).clamp(-2.0, float(wf + 1)).long()
+                    lv = (lp[..., 1] / lz.clamp(min=1e-3) * sy[:, None]).clamp(-2.0, float(hf + 1)).long()
                     vm = (lz > 0.5) & (lz < self.max_depth) & (lu >= 0) & (lu < wf) & (lv >= 0) & (lv < hf)
                     if vm.any():
                         zbuf_flat = torch.full((n_cam * hf * wf,), float("inf"), device=device, dtype=torch.float32)
@@ -124,10 +122,10 @@ class PerspectiveViewMapAuxHead(BaseModule):
                         zbuf_flat.scatter_reduce_(0, pix_idx, lz[c_ids, m_ids], reduce="amin", include_self=True)
                         z2d = zbuf_flat.view(n_cam, 1, hf, wf)
                         neg_z = torch.where(torch.isfinite(z2d), -z2d, torch.full_like(z2d, -1e6))
-                        eroded = -F.max_pool2d(neg_z, kernel_size=3, stride=1, padding=1)
+                        eroded = (-F.max_pool2d(neg_z, kernel_size=3, stride=1, padding=1)).squeeze(1)
                         zbuf_grid = torch.where(
                             eroded < 5e5,
-                            eroded.squeeze(1),
+                            eroded,
                             torch.full((n_cam, hf, wf), float("inf"), device=device, dtype=torch.float32),
                         )
 
@@ -137,8 +135,8 @@ class PerspectiveViewMapAuxHead(BaseModule):
             pts_dense = (p0.unsqueeze(2) + (p1 - p0).unsqueeze(2) * t_steps[None, None, :, None]).flatten(1, 2)
             cp = torch.einsum("cij,gpj->cgpi", P[:, :3, :3], pts_dense) + P[:, None, None, :3, 3]
             cz = cp[..., 2]
-            cu = (cp[..., 0] / cz.clamp(min=1e-3) * sx[:, None, None]).round().long()
-            cv_p = (cp[..., 1] / cz.clamp(min=1e-3) * sy[:, None, None]).round().long()
+            cu = (cp[..., 0] / cz.clamp(min=1e-3) * sx[:, None, None]).clamp(-2.0, float(wf + 1)).round().long()
+            cv_p = (cp[..., 1] / cz.clamp(min=1e-3) * sy[:, None, None]).clamp(-2.0, float(hf + 1)).round().long()
             keep = (cz >= 0.6) & (cz <= self.max_depth) & (cu >= 0) & (cu < wf) & (cv_p >= 0) & (cv_p < hf)
 
             cu_c = cu.clamp(0, wf - 1)
