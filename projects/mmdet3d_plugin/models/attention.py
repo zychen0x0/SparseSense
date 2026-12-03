@@ -149,6 +149,13 @@ class FlashMHA(nn.Module):
                 if key_padding_mask is not None:
                     pad_disallow = key_padding_mask[:, None, None, :].bool()
                     sdpa_mask = sdpa_mask.masked_fill(pad_disallow, float("-inf"))
+            elif key_padding_mask is None and attn_mask is not None and attn_mask.dim() == 2:
+                # Fast path for 2D boolean DN self-attention mask (zero per-batch allocation or .all() sync!)
+                disallow_2d = attn_mask.bool()
+                all_m_2d = disallow_2d.all(dim=-1, keepdim=True)
+                sdpa_mask = ((~disallow_2d) | all_m_2d)[None, None, :, :]
+                if all_m_2d.any():
+                    all_masked = all_m_2d[None, None, :, :]
             else:
                 disallow = torch.zeros((bs, 1, sq, sk), dtype=torch.bool, device=q.device)
                 if attn_mask is not None:

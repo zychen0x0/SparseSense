@@ -9,6 +9,10 @@ from mmengine.config import Config, DictAction
 from mmengine.runner import Runner
 
 cv2.setNumThreads(4)
+if torch.cuda.is_available():
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
 
 
 def parse_args():

@@ -56,7 +56,7 @@ class PVInstancePriorEnhancer(BaseModule):
 
     def init_weights(self):
         nn.init.constant_(self.fg_head[-1].bias, bias_init_with_prob(0.05))
-        xavier_init(self.gate_fc[0], distribution="uniform", bias=0.0)
+        xavier_init(self.gate_fc[0], distribution="uniform", bias=-1.5)
 
     def _compute_ray_embeddings(
         self,
@@ -72,11 +72,13 @@ class PVInstancePriorEnhancer(BaseModule):
         if proj is None:
             return torch.zeros((bs, k, self.embed_dims), device=u_px.device, dtype=dtype)
 
-        # Invert 4x4 projection_mat safely in float32 on CPU/GPU
+        # Invert 4x4 projection_mat via fast batched LU (fallback pinv only on singular mock inputs)
         P = proj.float()  # (B, N_cam, 4, 4)
         eye_pad = torch.eye(4, device=P.device, dtype=torch.float32).expand_as(P).clone()
         eye_pad[..., :3, :] = P[..., :3, :]
-        P_inv = torch.linalg.pinv(eye_pad)  # (B, N_cam, 4, 4)
+        P_inv, info = torch.linalg.inv_ex(eye_pad)
+        if (info != 0).any():
+            P_inv = torch.linalg.pinv(eye_pad)
 
         b_arange = torch.arange(bs, device=u_px.device)[:, None].expand(bs, k)
         P_inv_sel = P_inv[b_arange, cam_idx]  # (B, K, 4, 4)
@@ -148,34 +150,37 @@ class PVInstancePriorEnhancer(BaseModule):
                     torch.arange(wf, device=logits.device, dtype=torch.float32),
                     indexing="ij",
                 )
+                proj_f = proj.to(device=logits.device, dtype=torch.float32)
+                wh_f = img_wh.to(device=logits.device, dtype=torch.float32).clamp(min=1.0)
                 for b in range(bs):
                     boxes = gt_boxes_list[b]
                     if len(boxes) == 0:
                         continue
-                    centers = torch.cat(
-                        [boxes[:, :3].to(logits.device).float(), torch.ones((len(boxes), 1), device=logits.device)],
-                        dim=-1,
-                    )  # (N_b, 4)
-                    dims_max = boxes[:, 3:6].to(logits.device).float().max(dim=-1).values
-                    for cam_i in range(n_cam):
-                        P = proj[b, cam_i].float()
-                        cp = centers @ P[:3, :].T  # (N_b, 3)
-                        cz = cp[:, 2]
-                        valid = (cz > 0.8) & (cz < 60.0)
-                        if not valid.any():
-                            continue
-                        W_im = img_wh[b, cam_i, 0].float().clamp(min=1.0)
-                        H_im = img_wh[b, cam_i, 1].float().clamp(min=1.0)
-                        cu = cp[valid, 0] / cz[valid] * (wf / W_im)
-                        cv = cp[valid, 1] / cz[valid] * (hf / H_im)
-                        in_f = (cu >= 0) & (cu < wf) & (cv >= 0) & (cv < hf)
-                        if not in_f.any():
-                            continue
-                        cu, cv, cz_v, d_v = cu[in_f], cv[in_f], cz[valid][in_f], dims_max[valid][in_f]
-                        sigma = ((d_v * wf / (cz_v * 4.0)).clamp(min=1.2, max=5.0))[:, None, None]
-                        dist2 = (gx[None] - cu[:, None, None]) ** 2 + (gy[None] - cv[:, None, None]) ** 2
-                        g_map = torch.exp(-dist2 / (2.0 * sigma * sigma)).max(dim=0).values
-                        targets[b, cam_i, 0] = g_map
+                    boxes_f = boxes.to(device=logits.device, dtype=torch.float32)
+                    xyz = boxes_f[:, :3]  # (N_b, 3)
+                    dims_max = boxes_f[:, 3:6].max(dim=-1).values  # (N_b,)
+                    P_b = proj_f[b]  # (N_cam, 4, 4)
+                    cp = torch.einsum("cij,nj->cni", P_b[:, :3, :3], xyz) + P_b[:, None, :3, 3]
+                    cz = cp[..., 2]
+                    sx = wf / wh_f[b, :, 0]
+                    sy = hf / wh_f[b, :, 1]
+                    cu = cp[..., 0] / cz.clamp(min=1e-3) * sx[:, None]
+                    cv = cp[..., 1] / cz.clamp(min=1e-3) * sy[:, None]
+                    valid = (cz > 0.8) & (cz < 60.0) & (cu >= 0) & (cu < wf) & (cv >= 0) & (cv < hf)
+                    if not valid.any():
+                        continue
+                    c_ids, n_ids = torch.where(valid)
+                    cu_v = cu[c_ids, n_ids]
+                    cv_v = cv[c_ids, n_ids]
+                    cz_v = cz[c_ids, n_ids]
+                    d_v = dims_max[n_ids]
+                    sigma = (d_v * wf / (cz_v * 4.0)).clamp(min=1.2, max=5.0)[:, None, None]
+                    dist2 = (gx[None] - cu_v[:, None, None]) ** 2 + (gy[None] - cv_v[:, None, None]) ** 2
+                    g_maps = torch.exp(-dist2 / (2.0 * sigma * sigma))  # (M, H_f, W_f)
+                    flat_t = torch.zeros((n_cam, hf, wf), device=logits.device, dtype=torch.float32)
+                    idx_exp = c_ids[:, None, None].expand_as(g_maps)
+                    flat_t.scatter_reduce_(0, idx_exp, g_maps, reduce="amax", include_self=True)
+                    targets[b, :, 0] = flat_t
 
         probs = torch.sigmoid(logits)
         ce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")

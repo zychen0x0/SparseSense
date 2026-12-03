@@ -1,3 +1,4 @@
+import cv2
 import torch
 
 import numpy as np
@@ -22,8 +23,8 @@ class ResizeCropFlipImage(object):
         new_imgs = []
         for i in range(N):
             cfg_i = per_cam[i] if (per_cam is not None and i < len(per_cam)) else aug_config
-            img, mat = self._img_transform(np.uint8(imgs[i]), cfg_i)
-            new_imgs.append(np.array(img).astype(np.float32))
+            img, mat = self._img_transform(imgs[i], cfg_i)
+            new_imgs.append(img)
             results["lidar2img"][i] = mat @ results["lidar2img"][i]
             if "cam_intrinsic" in results:
                 K_new = mat[:3, :3] @ results["cam_intrinsic"][i][:3, :3]
@@ -43,27 +44,11 @@ class ResizeCropFlipImage(object):
             rw, rh = float(resize[0]), float(resize[1])
         else:
             rw = rh = float(resize)
-        resize_dims = (int(round(W * rw)), int(round(H * rh)))
-        crop = aug_configs.get("crop", [0, 0, *resize_dims])
-        flip = aug_configs.get("flip", False)
-        rotate = aug_configs.get("rotate", 0)
-
-        origin_dtype = img.dtype
-        if origin_dtype != np.uint8:
-            min_value = img.min()
-            max_vaule = img.max()
-            scale = 255 / max(max_vaule - min_value, 1e-5)
-            img = (img - min_value) * scale
-            img = np.uint8(img)
-        img = Image.fromarray(img)
-        img = img.resize(resize_dims).crop(crop)
-        if flip:
-            img = img.transpose(method=Image.FLIP_LEFT_RIGHT)
-        if rotate != 0:
-            img = img.rotate(rotate)
-        img = np.array(img).astype(np.float32)
-        if origin_dtype != np.uint8:
-            img = img / scale + min_value
+        new_w, new_h = int(round(W * rw)), int(round(H * rh))
+        resize_dims = (new_w, new_h)
+        crop = aug_configs.get("crop", [0, 0, new_w, new_h])
+        flip = bool(aug_configs.get("flip", False))
+        rotate = float(aug_configs.get("rotate", 0))
 
         transform_matrix = np.eye(3)
         transform_matrix[0, 0] = rw
@@ -82,12 +67,40 @@ class ResizeCropFlipImage(object):
                 [0, 0, 1],
             ]
         )
-        rot_center = np.array([crop[2] - crop[0], crop[3] - crop[1]]) / 2
+        out_w, out_h = int(crop[2] - crop[0]), int(crop[3] - crop[1])
+        rot_center = np.array([out_w, out_h]) / 2.0
         rot_matrix[:2, 2] = -rot_matrix[:2, :2] @ rot_center + rot_center
         transform_matrix = rot_matrix @ transform_matrix
+
+        # Fast & dtype-safe OpenCV resize/crop/flip/rotate (works natively for both uint8 and float32!)
+        img_rs = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+        c0, c1, c2, c3 = int(crop[0]), int(crop[1]), int(crop[2]), int(crop[3])
+        # Pad safely if crop extends outside resized image
+        if c0 < 0 or c1 < 0 or c2 > new_w or c3 > new_h:
+            pad_l, pad_t = max(0, -c0), max(0, -c1)
+            pad_r, pad_b = max(0, c2 - new_w), max(0, c3 - new_h)
+            img_rs = cv2.copyMakeBorder(
+                img_rs, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_CONSTANT, value=0
+            )
+            c0, c1, c2, c3 = c0 + pad_l, c1 + pad_t, c2 + pad_l, c3 + pad_t
+        img_cr = img_rs[c1:c3, c0:c2]
+        if flip:
+            img_cr = img_cr[:, ::-1]
+        if abs(rotate) > 1e-4:
+            M_rot = cv2.getRotationMatrix2D((out_w / 2.0, out_h / 2.0), rotate, 1.0)
+            img_cr = cv2.warpAffine(
+                np.ascontiguousarray(img_cr),
+                M_rot,
+                (out_w, out_h),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+        img_out = np.ascontiguousarray(img_cr, dtype=np.float32)
+
         extend_matrix = np.eye(4)
         extend_matrix[:3, :3] = transform_matrix
-        return img, extend_matrix
+        return img_out, extend_matrix
 
 
 @TRANSFORMS.register_module(force=True)

@@ -57,6 +57,8 @@ class TestSparseSenseAV2True3D(unittest.TestCase):
         for cfg_name in (
             "sparsesense_av2_3d_stage1_pro6000.py",
             "sparsesense_av2_3d_stage2_pro6000.py",
+            "sparsesense_av2_3d_mini_pro6000.py",
+            "sparsesense_av2_3d_camonly_stage1_pro6000.py",
         ):
             cfg_path = REPO_ROOT / "projects" / "configs" / cfg_name
             self.assertTrue(cfg_path.exists(), f"Missing {cfg_path}")
@@ -67,6 +69,15 @@ class TestSparseSenseAV2True3D(unittest.TestCase):
             self.assertEqual(cfg.model.head.map_head.decoder.coords_dim, 3)
             self.assertEqual(len(cfg.model.head.map_head.reg_weights), 60)
             self.assertEqual(cfg.optim_wrapper.dtype, "bfloat16")
+            # Regression guard: ResizeCropFlipImage MUST precede NormalizeMultiviewImage!
+            for pipe_attr in ("train_pipeline", "test_pipeline"):
+                pipe = getattr(cfg, pipe_attr)
+                types = [step["type"] for step in pipe]
+                self.assertLess(
+                    types.index("ResizeCropFlipImage"),
+                    types.index("NormalizeMultiviewImage"),
+                    f"{cfg_name}.{pipe_attr} placed Normalize before ResizeCropFlip!",
+                )
 
     def test_02_true3d_keypoints_corner_loss_pv_modules_and_3d_grade_attn(self):
         # 1. SparsePoint3DKeyPointsGenerator (`coords_dim=3`) + 6-DoF pitch projection
@@ -511,7 +522,12 @@ class TestSparseSenseAV2True3D(unittest.TestCase):
             ann_pkl = td_path / "val.pkl"
             mmengine.dump({"infos": fake_infos, "metadata": {"coords_dim": 3}}, str(ann_pkl))
             metric = AV2SparseSenseMetric(
-                ann_file=str(ann_pkl), with_det=True, with_track=True, with_map=True, with_motion=True
+                ann_file=str(ann_pkl),
+                work_dir=str(td_path),
+                with_det=True,
+                with_track=True,
+                with_map=True,
+                with_motion=True,
             )
             metric.process(collated, preds)
             eval_res = metric.compute_metrics(metric.results)

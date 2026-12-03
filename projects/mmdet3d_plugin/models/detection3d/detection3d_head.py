@@ -44,10 +44,13 @@ class Sparse4DHead(BaseModule):
         cls_threshold_to_reg: float = -1,
         dn_loss_weight: float = 5.0,
         decouple_attn: bool = True,
+        compile_decoder_mlp: bool = False,
         init_cfg: dict = None,
         **kwargs,
     ):
         super(Sparse4DHead, self).__init__(init_cfg)
+        self.compile_decoder_mlp = bool(compile_decoder_mlp)
+        self._compiled_ready = False
         self.num_decoder = num_decoder
         self.num_single_frame_decoder = num_single_frame_decoder
         self.gt_cls_key = gt_cls_key
@@ -156,6 +159,22 @@ class Sparse4DHead(BaseModule):
             )
         )
 
+    def _maybe_compile_submodules(self, tensor_ref: torch.Tensor):
+        if self._compiled_ready or not self.compile_decoder_mlp:
+            return
+        self._compiled_ready = True
+        if not tensor_ref.is_cuda or not hasattr(torch, "compile"):
+            return
+        try:
+            self.anchor_encoder.forward = torch.compile(
+                self.anchor_encoder.forward, dynamic=True
+            )
+            for op, layer in zip(self.operation_order, self.layers):
+                if layer is not None and op in ("ffn", "refine"):
+                    layer.forward = torch.compile(layer.forward, dynamic=True)
+        except Exception as exc:
+            warnings.warn(f"Skipping torch.compile on Sparse4DHead MLP layers: {exc}")
+
     def forward(
         self,
         feature_maps: Union[torch.Tensor, List],
@@ -164,6 +183,7 @@ class Sparse4DHead(BaseModule):
     ):
         if isinstance(feature_maps, torch.Tensor):
             feature_maps = [feature_maps]
+        self._maybe_compile_submodules(feature_maps[0])
         batch_size = feature_maps[0].shape[0]
 
         if (

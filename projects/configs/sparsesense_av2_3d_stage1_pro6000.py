@@ -41,12 +41,27 @@ num_levels = len(strides)
 num_depth_layers = 3
 drop_out = 0.1
 
+import os as _os
+
 input_shape = (640, 480)  # (W, H) unified across portrait `ring_front_center` & 6 surround cameras
-batch_size_per_gpu = 8    # Single 98GB RTX PRO 6000 fits batch_size=8 comfortably without grad accumulation!
+batch_size_per_gpu = 16   # Single 98GB RTX PRO 6000 (~68 GiB VRAM at BS=16, matching 8x2 Global BS=16!)
 num_epochs = 6            # Standard AV2 5Hz/10Hz perception & mapping schedule (MapTRv2 / MapQR / MV2DFusion)
 
 data_root = "/root/autodl-tmp/data/av2/"
 anno_root = "data/infos/av2/"
+
+_nuim_ckpt = "ckpt/nuimages_htc_r50_fpn.pth"
+_imnet_ckpt = "ckpt/resnet50-19c8e357.pth"
+_has_nuim = _os.path.isfile(_nuim_ckpt)
+
+# Gentle log-power long-tail positive box regression boost across AV2 10 classes
+# [reg_veh, large_veh, bus, truck, trailer, ped, bicyclist, motorcyclist, cone, bollard]
+cls_reg_boost = [1.00, 1.25, 1.30, 1.15, 1.50, 1.05, 1.35, 1.45, 1.10, 1.05]
+# Rotational symmetry yaw mask for cylindrical classes (8: construction_cone, 9: bollard)
+cls_wise_reg_weights = {
+    8: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+    9: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+}
 
 task_config = dict(
     with_det=True,
@@ -58,6 +73,7 @@ task_config = dict(
 # ================== Model Definition ==================
 model = dict(
     type="SparseSense",
+    init_cfg=dict(type="Pretrained", checkpoint=_nuim_ckpt) if _has_nuim else None,
     data_preprocessor=dict(type="SparseSenseDataPreprocessor"),
     use_grid_mask=True,
     use_deformable_func=use_deformable_func,
@@ -72,7 +88,11 @@ model = dict(
         with_cp=False,
         out_indices=(0, 1, 2, 3),
         norm_cfg=dict(type="BN", requires_grad=True),
-        init_cfg=dict(type="Pretrained", checkpoint="ckpt/resnet50-19c8e357.pth"),
+        init_cfg=(
+            None
+            if _has_nuim
+            else (dict(type="Pretrained", checkpoint=_imnet_ckpt) if _os.path.isfile(_imnet_ckpt) else None)
+        ),
     ),
     img_neck=dict(
         type="mmdet.FPN",
@@ -118,6 +138,7 @@ model = dict(
             type="Sparse4DHead",
             cls_threshold_to_reg=0.05,
             decouple_attn=True,
+            compile_decoder_mlp=True,
             pv_prior_enhancer=dict(
                 type="PVInstancePriorEnhancer",
                 embed_dims=embed_dims,
@@ -187,7 +208,7 @@ model = dict(
                 fusion_mode="gated",
                 use_ground_prior=False,
                 ground_height=ground_height,
-                modality_drop_prob=0.1,
+                modality_drop_prob=0.05,
                 attn_drop=0.15,
                 use_deformable_func=use_deformable_func,
                 use_camera_embed=True,
@@ -223,6 +244,7 @@ model = dict(
                 cls_weight=2.0,
                 box_weight=0.25,
                 reg_weights=[2.0] * 3 + [0.5] * 3 + [0.0] * 4,
+                cls_wise_reg_weights=cls_wise_reg_weights,
             ),
             loss_cls=dict(
                 type="mmdet.FocalLoss",
@@ -236,6 +258,8 @@ model = dict(
                 loss_box=dict(type="mmdet.L1Loss", loss_weight=0.25),
                 loss_centerness=dict(type="mmdet.CrossEntropyLoss", use_sigmoid=True),
                 loss_yawness=dict(type="mmdet.GaussianFocalLoss"),
+                cls_allow_reverse=[8, 9],
+                cls_reg_boost=cls_reg_boost,
             ),
             decoder=dict(type="SparseBox3DDecoder"),
             reg_weights=[2.0] * 3 + [1.0] * 7,
@@ -244,6 +268,7 @@ model = dict(
             type="Sparse4DHead",
             cls_threshold_to_reg=0.05,
             decouple_attn=False,
+            compile_decoder_mlp=True,
             instance_bank=dict(
                 type="InstanceBank",
                 num_anchor=100,
@@ -307,7 +332,7 @@ model = dict(
                 fusion_mode="gated",
                 use_ground_prior=True,
                 ground_height=ground_height,
-                modality_drop_prob=0.1,
+                modality_drop_prob=0.05,
                 attn_drop=0.15,
                 use_deformable_func=use_deformable_func,
                 use_camera_embed=True,
@@ -398,7 +423,7 @@ data_aug_conf = dict(
 )
 
 train_pipeline = [
-    dict(type="LoadMultiViewImageFromFiles", to_float32=True, undistort=True),
+    dict(type="LoadMultiViewImageFromFiles", to_float32=False, undistort=True),
     dict(type="LoadPointsFromFile", coord_type="LIDAR", load_dim=5, use_dim=5),
     dict(
         type="LoadPointsFromMultiSweeps",
@@ -408,14 +433,14 @@ train_pipeline = [
         remove_close=True,
         close_radius=1.4,
     ),
-    dict(type="BBoxRotation"),
-    dict(type="PhotoMetricDistortionMultiViewImage"),
-    dict(type="NormalizeMultiviewImage", **img_norm_cfg),
     dict(type="ResizeCropFlipImage"),
     dict(
         type="MultiScaleDepthMapGenerator",
         downsample=strides[:num_depth_layers],
     ),
+    dict(type="BBoxRotation"),
+    dict(type="PhotoMetricDistortionMultiViewImage"),
+    dict(type="NormalizeMultiviewImage", **img_norm_cfg),
     dict(
         type="CircleObjectRangeFilter",
         class_dist_thred=[55.0] * 5 + [42.0] * 3 + [35.0] * 2,
@@ -454,7 +479,7 @@ train_pipeline = [
 ]
 
 test_pipeline = [
-    dict(type="LoadMultiViewImageFromFiles", to_float32=True, undistort=True),
+    dict(type="LoadMultiViewImageFromFiles", to_float32=False, undistort=True),
     dict(type="LoadPointsFromFile", coord_type="LIDAR", load_dim=5, use_dim=5),
     dict(
         type="LoadPointsFromMultiSweeps",
@@ -465,9 +490,9 @@ test_pipeline = [
         close_radius=1.4,
         test_mode=True,
     ),
+    dict(type="ResizeCropFlipImage"),
     dict(type="NormalizeMultiviewImage", **img_norm_cfg),
     dict(type="PointsRangeFilter", point_cloud_range=point_cloud_range),
-    dict(type="ResizeCropFlipImage"),
     dict(type="NuScenesSparse4DAdaptor"),
     dict(
         type="PackSparseSenseInputs",
@@ -485,7 +510,7 @@ test_pipeline = [
 
 train_dataloader = dict(
     batch_size=batch_size_per_gpu,
-    num_workers=8,
+    num_workers=12,
     persistent_workers=True,
     sampler=dict(type="DefaultSampler", shuffle=False),
     batch_sampler=dict(type="GroupInBatchSampler"),
@@ -547,19 +572,19 @@ test_evaluator = val_evaluator
 optim_wrapper = dict(
     type="AmpOptimWrapper",
     dtype="bfloat16",
-    optimizer=dict(type="AdamW", lr=3e-4, weight_decay=0.01),
-    paramwise_cfg=dict(custom_keys={"img_backbone": dict(lr_mult=0.2)}),
+    optimizer=dict(type="AdamW", lr=4.2e-4, weight_decay=0.01),
+    paramwise_cfg=dict(custom_keys={"img_backbone": dict(lr_mult=0.25)}),
     clip_grad=dict(max_norm=25.0, norm_type=2),
 )
 
 param_scheduler = [
-    dict(type="LinearLR", start_factor=1.0 / 3.0, by_epoch=False, begin=0, end=500),
+    dict(type="LinearLR", start_factor=1.0 / 3.0, by_epoch=False, begin=0, end=350),
     dict(
         type="CosineAnnealingLR",
         begin=0,
         end=num_epochs,
         by_epoch=True,
-        eta_min=3e-6,
+        eta_min=4e-6,
     ),
 ]
 
@@ -572,7 +597,7 @@ default_hooks = dict(
     logger=dict(type="LoggerHook", interval=50),
     checkpoint=dict(type="CheckpointHook", interval=1, max_keep_ckpts=3, save_best="av2/mAP_3D", rule="greater"),
 )
-auto_scale_lr = dict(enable=True, base_batch_size=8)
+auto_scale_lr = dict(enable=True, base_batch_size=16)
 env_cfg = dict(
     cudnn_benchmark=True,
     mp_cfg=dict(mp_start_method="fork", opencv_num_threads=0),

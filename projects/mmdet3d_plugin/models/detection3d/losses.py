@@ -15,6 +15,7 @@ class SparseBox3DLoss(nn.Module):
         loss_centerness=None,
         loss_yawness=None,
         cls_allow_reverse=None,
+        cls_reg_boost=None,
     ):
         super().__init__()
 
@@ -27,6 +28,7 @@ class SparseBox3DLoss(nn.Module):
         self.loss_cns = build(loss_centerness, MODELS)
         self.loss_yns = build(loss_yawness, MODELS)
         self.cls_allow_reverse = cls_allow_reverse
+        self.cls_reg_boost = list(cls_reg_boost) if cls_reg_boost is not None else None
 
     def forward(
         self,
@@ -62,6 +64,18 @@ class SparseBox3DLoss(nn.Module):
                 -box_target[..., [SIN_YAW, COS_YAW]],
                 box_target[..., [SIN_YAW, COS_YAW]],
             )
+
+        if (
+            self.cls_reg_boost is not None
+            and cls_target is not None
+            and weight is not None
+            and len(cls_target) > 0
+        ):
+            boost_lut = box.new_tensor(self.cls_reg_boost)
+            valid_c = (cls_target >= 0) & (cls_target < len(boost_lut))
+            cls_mult = torch.ones_like(cls_target, dtype=box.dtype)
+            cls_mult[valid_c] = boost_lut[cls_target[valid_c]]
+            weight = weight * cls_mult.unsqueeze(-1)
 
         output = {}
         box_loss = self.loss_box(

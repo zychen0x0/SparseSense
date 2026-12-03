@@ -92,6 +92,9 @@ class CrossModalSparseAggregation(DeformableFeatureAggregation):
                     Linear(self.embed_dims * 2, self.embed_dims),
                     nn.LayerNorm(self.embed_dims),
                 )
+                self.fusion_scale = nn.Parameter(
+                    torch.full((1, 1, self.embed_dims), 0.1)
+                )
         else:
             self.pts_weights_fc = None
             self.pts_z_fc = None
@@ -99,6 +102,7 @@ class CrossModalSparseAggregation(DeformableFeatureAggregation):
             self.pts_proj = None
             self.gate_net = None
             self.fusion_proj = None
+            self.fusion_scale = None
 
     def init_weight(self):
         super().init_weight()
@@ -252,7 +256,7 @@ class CrossModalSparseAggregation(DeformableFeatureAggregation):
                 fused_delta = self.fusion_proj(
                     torch.cat([g_img * feat_img_m, g_pts * feat_pts_m], dim=-1)
                 )
-                features = feat_img + fused_delta
+                features = feat_img_m + self.fusion_scale.to(fused_delta.dtype) * fused_delta
 
         output = self.proj_drop(self.output_proj(features))
         if self.residual_mode == "add":

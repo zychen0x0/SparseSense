@@ -26,6 +26,14 @@ def sync_random_seed(seed=None, device=None):
     return int(random_num.item())
 
 
+class _EpochHolder:
+    def __init__(self):
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int):
+        self.epoch = int(epoch)
+
+
 @DATA_SAMPLERS.register_module(force=True)
 class GroupInBatchSampler(Sampler):
     """Infinite sequence-aware batch sampler compatible with MMEngine Runner.build_dataloader."""
@@ -55,6 +63,7 @@ class GroupInBatchSampler(Sampler):
             rank = _rank
 
         self.dataset = dataset
+        self.sampler = sampler if sampler is not None else _EpochHolder()
         self.batch_size = batch_size
         self.world_size = world_size
         self.rank = rank

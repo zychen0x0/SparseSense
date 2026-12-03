@@ -63,6 +63,9 @@ class GroundGeometryPrior(BaseModule):
             (bs, 5, self.grid_h, self.grid_w), device=device, dtype=out_dtype
         )
 
+        all_flat = []
+        all_z = []
+        all_int = []
         for b, pts in enumerate(points_list):
             if pts is None or pts.numel() == 0:
                 continue
@@ -79,58 +82,58 @@ class GroundGeometryPrior(BaseModule):
             if pts_f.numel() == 0:
                 continue
 
-            ix = torch.floor((pts_f[:, 0] - x_min) / cell_x).long()
-            iy = torch.floor((pts_f[:, 1] - y_min) / cell_y).long()
-            ix = ix.clamp(0, self.grid_w - 1)
-            iy = iy.clamp(0, self.grid_h - 1)
-            flat_idx = iy * self.grid_w + ix
-
+            ix = torch.floor((pts_f[:, 0] - x_min) / cell_x).long().clamp(0, self.grid_w - 1)
+            iy = torch.floor((pts_f[:, 1] - y_min) / cell_y).long().clamp(0, self.grid_h - 1)
+            flat_idx = b * num_cells + iy * self.grid_w + ix
             z = pts_f[:, 2]
             intensity = (
                 torch.clamp(pts_f[:, 3] / self.intensity_scale, 0.0, 1.0)
                 if pts_f.shape[1] > 3
                 else torch.zeros_like(z)
             )
+            all_flat.append(flat_idx)
+            all_z.append(z)
+            all_int.append(intensity)
 
-            count = torch.zeros(num_cells, device=device, dtype=out_dtype)
-            count.index_add_(0, flat_idx, torch.ones_like(z))
+        if not all_flat:
+            return prior.to(dtype=ref.dtype)
 
-            sum_z = torch.zeros(num_cells, device=device, dtype=out_dtype)
-            sum_z.index_add_(0, flat_idx, z)
+        flat_cat = torch.cat(all_flat, dim=0)
+        z_cat = torch.cat(all_z, dim=0)
+        int_cat = torch.cat(all_int, dim=0)
+        total_cells = bs * num_cells
 
-            sum_int = torch.zeros(num_cells, device=device, dtype=out_dtype)
-            sum_int.index_add_(0, flat_idx, intensity)
+        count = torch.zeros(total_cells, device=device, dtype=out_dtype)
+        count.index_add_(0, flat_cat, torch.ones_like(z_cat))
 
-            max_z = torch.full((num_cells,), z_min, device=device, dtype=out_dtype)
-            min_z = torch.full((num_cells,), z_max, device=device, dtype=out_dtype)
-            max_int = torch.zeros(num_cells, device=device, dtype=out_dtype)
+        sum_z = torch.zeros(total_cells, device=device, dtype=out_dtype)
+        sum_z.index_add_(0, flat_cat, z_cat)
 
-            max_z.scatter_reduce_(0, flat_idx, z, reduce="amax", include_self=False)
-            min_z.scatter_reduce_(0, flat_idx, z, reduce="amin", include_self=False)
-            max_int.scatter_reduce_(
-                0, flat_idx, intensity, reduce="amax", include_self=False
-            )
+        sum_int = torch.zeros(total_cells, device=device, dtype=out_dtype)
+        sum_int.index_add_(0, flat_cat, int_cat)
 
-            valid = count > 0
-            safe_count = count.clamp(min=1.0)
-            mean_z = torch.where(
-                valid,
-                (sum_z / safe_count - self.ground_height) / self.z_scale,
-                torch.zeros_like(count),
-            )
-            delta_z = torch.where(
-                valid,
-                torch.clamp(max_z - min_z, 0.0, self.span_max) / self.span_max,
-                torch.zeros_like(count),
-            )
-            mean_int = torch.where(
-                valid, sum_int / safe_count, torch.zeros_like(count)
-            )
-            max_int = torch.where(valid, max_int, torch.zeros_like(count))
-            log_density = torch.clamp(torch.log1p(count) / self.density_scale, 0.0, 1.0)
+        max_z = torch.full((total_cells,), z_min, device=device, dtype=out_dtype)
+        min_z = torch.full((total_cells,), z_max, device=device, dtype=out_dtype)
+        max_int = torch.zeros(total_cells, device=device, dtype=out_dtype)
 
-            prior[b] = torch.stack(
-                [mean_z, delta_z, mean_int, max_int, log_density], dim=0
-            ).view(5, self.grid_h, self.grid_w)
+        max_z.scatter_reduce_(0, flat_cat, z_cat, reduce="amax", include_self=False)
+        min_z.scatter_reduce_(0, flat_cat, z_cat, reduce="amin", include_self=False)
+        max_int.scatter_reduce_(0, flat_cat, int_cat, reduce="amax", include_self=False)
 
+        valid = count > 0
+        zeros = torch.zeros_like(count)
+        safe_count = count.clamp(min=1.0)
+        mean_z = torch.where(valid, (sum_z / safe_count - self.ground_height) / self.z_scale, zeros)
+        delta_z = torch.where(valid, torch.clamp(max_z - min_z, 0.0, self.span_max) / self.span_max, zeros)
+        mean_int = torch.where(valid, sum_int / safe_count, zeros)
+        max_int = torch.where(valid, max_int, zeros)
+        log_density = torch.clamp(torch.log1p(count) / self.density_scale, 0.0, 1.0)
+
+        prior = (
+            torch.stack([mean_z, delta_z, mean_int, max_int, log_density], dim=1)
+            .view(bs, num_cells, 5)
+            .permute(0, 2, 1)
+            .contiguous()
+            .view(bs, 5, self.grid_h, self.grid_w)
+        )
         return prior.to(dtype=ref.dtype)
