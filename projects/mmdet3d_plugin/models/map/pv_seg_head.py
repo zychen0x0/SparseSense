@@ -67,7 +67,8 @@ class PerspectiveViewMapAuxHead(BaseModule):
         data: dict,
     ) -> torch.Tensor:
         bs, n_cam, n_cls, hf, wf = logits.shape
-        targets = torch.zeros((bs, n_cam, n_cls, hf, wf), dtype=logits.dtype, device=logits.device)
+        device = logits.device
+        targets = torch.zeros((bs, n_cam, n_cls, hf, wf), dtype=logits.dtype, device=device)
         proj_mats = data.get("projection_mat")
         img_wh = data.get("image_wh")
         gt_map_pts_list = data.get("gt_map_pts")
@@ -76,82 +77,84 @@ class PerspectiveViewMapAuxHead(BaseModule):
             return targets
 
         points_list = data.get("points")
-        proj_np = proj_mats.detach().cpu().numpy()
-        wh_np = img_wh.detach().cpu().numpy()
+        proj_f = proj_mats.to(device=device, dtype=torch.float32)
+        wh_f = img_wh.to(device=device, dtype=torch.float32)
+        t_steps = torch.linspace(0.0, 1.0, 24, device=device, dtype=torch.float32)
 
         for b in range(bs):
             pts_m = gt_map_pts_list[b]
             lbl_m = gt_map_labels_list[b]
             if len(lbl_m) == 0:
                 continue
-            # Take canonical permutation 0: shape (N_gt, num_sample, coords_dim)
-            raw = pts_m[:, 0].detach().cpu().numpy() if pts_m.dim() == 4 else pts_m.detach().cpu().numpy()
-            if raw.shape[-1] == 2:
-                z_col = np.full(raw.shape[:-1] + (1,), -1.84, dtype=np.float32)
-                raw = np.concatenate([raw, z_col], axis=-1)
-            lbl_np = lbl_m.detach().cpu().numpy()
+            lbl_t = lbl_m.to(device=device, dtype=torch.long)
+            valid_cls = (lbl_t >= 0) & (lbl_t < n_cls)
+            if not valid_cls.any():
+                continue
 
-            lidar_xyz = None
+            raw = (pts_m[:, 0] if pts_m.dim() == 4 else pts_m).to(device=device, dtype=torch.float32)
+            raw = raw[valid_cls]
+            lbl_t = lbl_t[valid_cls]
+            if raw.shape[-1] == 2:
+                z_col = torch.full(raw.shape[:-1] + (1,), -1.84, device=device, dtype=torch.float32)
+                raw = torch.cat([raw, z_col], dim=-1)
+
+            P = proj_f[b]  # (N_cam, 4, 4)
+            sx = wf / wh_f[b, :, 0].clamp(min=1.0)
+            sy = hf / wh_f[b, :, 1].clamp(min=1.0)
+
+            # 1. Batched 7-camera t=0 keyframe LiDAR Z-Buffer on GPU/CPU tensor
+            zbuf_grid = None
             if points_list is not None and b < len(points_list) and len(points_list[b]) > 0:
-                pts_b = points_list[b]
+                pts_b = points_list[b].to(device=device, dtype=torch.float32)
                 if pts_b.shape[-1] >= 5:
-                    # Build occlusion Z-Buffer strictly from t=0 keyframe LiDAR sweep to avoid dynamic ghosting!
                     kf_m = pts_b[:, 4].abs() < 1e-3
                     if kf_m.any():
                         pts_b = pts_b[kf_m]
-                lidar_xyz = pts_b[:, :3].detach().cpu().numpy()
-                if len(lidar_xyz) > 12000:
-                    lidar_xyz = lidar_xyz[:: max(1, len(lidar_xyz) // 12000)]
+                xyz = pts_b[:: max(1, len(pts_b) // 16000), :3]
+                if len(xyz) > 0:
+                    lp = torch.einsum("cij,mj->cmi", P[:, :3, :3], xyz) + P[:, None, :3, 3]
+                    lz = lp[..., 2]
+                    lu = (lp[..., 0] / lz.clamp(min=1e-3) * sx[:, None]).long()
+                    lv = (lp[..., 1] / lz.clamp(min=1e-3) * sy[:, None]).long()
+                    vm = (lz > 0.5) & (lz < self.max_depth) & (lu >= 0) & (lu < wf) & (lv >= 0) & (lv < hf)
+                    if vm.any():
+                        zbuf_flat = torch.full((n_cam * hf * wf,), float("inf"), device=device, dtype=torch.float32)
+                        c_ids, m_ids = torch.where(vm)
+                        pix_idx = c_ids * (hf * wf) + lv[c_ids, m_ids] * wf + lu[c_ids, m_ids]
+                        zbuf_flat.scatter_reduce_(0, pix_idx, lz[c_ids, m_ids], reduce="amin", include_self=True)
+                        z2d = zbuf_flat.view(n_cam, 1, hf, wf)
+                        neg_z = torch.where(torch.isfinite(z2d), -z2d, torch.full_like(z2d, -1e6))
+                        eroded = -F.max_pool2d(neg_z, kernel_size=3, stride=1, padding=1)
+                        zbuf_grid = torch.where(
+                            eroded < 5e5,
+                            eroded.squeeze(1),
+                            torch.full((n_cam, hf, wf), float("inf"), device=device, dtype=torch.float32),
+                        )
 
-            for cam_i in range(n_cam):
-                W_img, H_img = float(wh_np[b, cam_i, 0]), float(wh_np[b, cam_i, 1])
-                sx = wf / max(W_img, 1.0)
-                sy = hf / max(H_img, 1.0)
-                P = proj_np[b, cam_i]  # (4, 4)
+            # 2. Vectorized 7-camera dense 3D polyline rasterization with Z-Buffer occlusion gating
+            p0 = raw[:, :-1, :]
+            p1 = raw[:, 1:, :]
+            pts_dense = (p0.unsqueeze(2) + (p1 - p0).unsqueeze(2) * t_steps[None, None, :, None]).flatten(1, 2)
+            cp = torch.einsum("cij,gpj->cgpi", P[:, :3, :3], pts_dense) + P[:, None, None, :3, 3]
+            cz = cp[..., 2]
+            cu = (cp[..., 0] / cz.clamp(min=1e-3) * sx[:, None, None]).round().long()
+            cv_p = (cp[..., 1] / cz.clamp(min=1e-3) * sy[:, None, None]).round().long()
+            keep = (cz >= 0.6) & (cz <= self.max_depth) & (cu >= 0) & (cu < wf) & (cv_p >= 0) & (cv_p < hf)
 
-                # Coarse LiDAR Z-buffer on feature grid (filters underpass streets beneath bridge decks & cars!)
-                zbuf = np.full((hf, wf), np.inf, dtype=np.float32)
-                if lidar_xyz is not None and len(lidar_xyz) > 0:
-                    lp = lidar_xyz @ P[:3, :3].T + P[:3, 3]
-                    lz = lp[:, 2]
-                    vm = (lz > 0.5) & (lz < self.max_depth)
-                    if np.any(vm):
-                        lu = (lp[vm, 0] / lz[vm] * sx).astype(np.int32)
-                        lv = (lp[vm, 1] / lz[vm] * sy).astype(np.int32)
-                        lz_v = lz[vm]
-                        in_f = (lu >= 0) & (lu < wf) & (lv >= 0) & (lv < hf)
-                        lu, lv, lz_v = lu[in_f], lv[in_f], lz_v[in_f]
-                        if len(lz_v) > 0:
-                            order = np.argsort(lz_v)[::-1]
-                            zbuf[lv[order], lu[order]] = lz_v[order]
-                            # 3x3 min-dilation so sparse LiDAR beams form a solid occlusion shield
-                            zbuf = cv2.erode(zbuf, np.ones((3, 3), dtype=np.uint8))
+            cu_c = cu.clamp(0, wf - 1)
+            cv_c = cv_p.clamp(0, hf - 1)
+            if zbuf_grid is not None:
+                c_grid = torch.arange(n_cam, device=device)[:, None, None].expand_as(cu_c)
+                zb_val = zbuf_grid[c_grid, cv_c, cu_c]
+                keep = keep & ((~torch.isfinite(zb_val)) | (cz <= zb_val + self.z_buffer_margin))
 
-                masks_np = np.zeros((n_cls, hf, wf), dtype=np.uint8)
-                for g_idx in range(len(lbl_np)):
-                    cls_id = int(lbl_np[g_idx])
-                    if cls_id < 0 or cls_id >= n_cls:
-                        continue
-                    poly3d = raw[g_idx]  # (num_sample, 3)
-                    cp = poly3d @ P[:3, :3].T + P[:3, 3]
-                    cz = cp[:, 2]
-                    cu = cp[:, 0] / np.maximum(cz, 1e-3) * sx
-                    cv_p = cp[:, 1] / np.maximum(cz, 1e-3) * sy
-                    for s_i in range(len(poly3d) - 1):
-                        if cz[s_i] < 0.6 or cz[s_i + 1] < 0.6:
-                            continue
-                        if cz[s_i] > self.max_depth and cz[s_i + 1] > self.max_depth:
-                            continue
-                        mx = int(np.clip(0.5 * (cu[s_i] + cu[s_i + 1]), 0, wf - 1))
-                        my = int(np.clip(0.5 * (cv_p[s_i] + cv_p[s_i + 1]), 0, hf - 1))
-                        mz = 0.5 * (cz[s_i] + cz[s_i + 1])
-                        if np.isfinite(zbuf[my, mx]) and mz > zbuf[my, mx] + self.z_buffer_margin:
-                            continue
-                        p0 = (int(round(cu[s_i])), int(round(cv_p[s_i])))
-                        p1 = (int(round(cu[s_i + 1])), int(round(cv_p[s_i + 1])))
-                        cv2.line(masks_np[cls_id], p0, p1, 1, self.line_thickness)
-
-                targets[b, cam_i] = torch.from_numpy(masks_np).to(device=logits.device, dtype=logits.dtype)
+            if keep.any():
+                canvas = torch.zeros((n_cam, n_cls, hf, wf), device=device, dtype=torch.float32)
+                ci, gi, pi = torch.where(keep)
+                canvas[ci, lbl_t[gi], cv_c[ci, gi, pi], cu_c[ci, gi, pi]] = 1.0
+                if self.line_thickness >= 2:
+                    canvas = F.max_pool2d(canvas, kernel_size=3, stride=1, padding=1)
+                targets[b] = canvas.to(dtype=logits.dtype)
         return targets
 
     def loss(self, pv_feat_level0: torch.Tensor, data: dict) -> Dict[str, torch.Tensor]:
