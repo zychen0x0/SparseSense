@@ -1,4 +1,5 @@
 import copy
+from inspect import signature
 import itertools
 import numpy as np
 import torch
@@ -38,6 +39,7 @@ class GroupInBatchSampler(Sampler):
         seed=0,
         skip_prob=0.0,
         sequence_flip_prob=0.0,
+        finite_epoch=True,
         sampler=None,
     ):
         if dataset is None and sampler is not None:
@@ -81,7 +83,17 @@ class GroupInBatchSampler(Sampler):
         self.aug_per_local_sample = [None for _ in range(self.batch_size)]
         self.skip_prob = skip_prob
         self.sequence_flip_prob = sequence_flip_prob
+        self.finite_epoch = bool(finite_epoch)
         self.epoch = 0
+        self._aug_accepts_info = (
+            hasattr(self.dataset, "get_augmentation")
+            and len(signature(self.dataset.get_augmentation).parameters) >= 1
+        )
+
+    def _sample_augmentation(self, sample_idx: int):
+        if self._aug_accepts_info and hasattr(self.dataset, "data_infos"):
+            return self.dataset.get_augmentation(self.dataset.data_infos[sample_idx])
+        return self.dataset.get_augmentation()
 
     def _infinite_group_indices(self):
         g = torch.Generator()
@@ -97,44 +109,52 @@ class GroupInBatchSampler(Sampler):
             self.global_batch_size,
         )
 
-    def __iter__(self):
-        while True:
-            curr_batch = []
-            for local_sample_idx in range(self.batch_size):
-                skip = (
-                    np.random.uniform() < self.skip_prob
-                    and len(self.buffer_per_local_sample[local_sample_idx]) > 1
+    def _next_batch(self):
+        curr_batch = []
+        for local_sample_idx in range(self.batch_size):
+            skip = (
+                np.random.uniform() < self.skip_prob
+                and len(self.buffer_per_local_sample[local_sample_idx]) > 1
+            )
+            if len(self.buffer_per_local_sample[local_sample_idx]) == 0:
+                new_group_idx = next(
+                    self.group_indices_per_global_sample_idx[local_sample_idx]
                 )
-                if len(self.buffer_per_local_sample[local_sample_idx]) == 0:
-                    new_group_idx = next(
-                        self.group_indices_per_global_sample_idx[local_sample_idx]
+                self.buffer_per_local_sample[local_sample_idx] = copy.deepcopy(
+                    self.group_idx_to_sample_idxs[new_group_idx]
+                )
+                if np.random.uniform() < self.sequence_flip_prob:
+                    self.buffer_per_local_sample[local_sample_idx] = (
+                        self.buffer_per_local_sample[local_sample_idx][::-1]
                     )
-                    self.buffer_per_local_sample[local_sample_idx] = copy.deepcopy(
-                        self.group_idx_to_sample_idxs[new_group_idx]
-                    )
-                    if np.random.uniform() < self.sequence_flip_prob:
-                        self.buffer_per_local_sample[local_sample_idx] = (
-                            self.buffer_per_local_sample[local_sample_idx][::-1]
-                        )
-                    if self.dataset.keep_consistent_seq_aug:
-                        self.aug_per_local_sample[local_sample_idx] = (
-                            self.dataset.get_augmentation()
-                        )
-
-                if not self.dataset.keep_consistent_seq_aug:
+                if self.dataset.keep_consistent_seq_aug:
+                    first_idx = self.buffer_per_local_sample[local_sample_idx][0]
                     self.aug_per_local_sample[local_sample_idx] = (
-                        self.dataset.get_augmentation()
+                        self._sample_augmentation(first_idx)
                     )
 
-                if skip:
-                    self.buffer_per_local_sample[local_sample_idx].pop(0)
-                curr_batch.append(
-                    dict(
-                        idx=self.buffer_per_local_sample[local_sample_idx].pop(0),
-                        aug_config=self.aug_per_local_sample[local_sample_idx],
-                    )
+            if skip:
+                self.buffer_per_local_sample[local_sample_idx].pop(0)
+            chosen_idx = self.buffer_per_local_sample[local_sample_idx].pop(0)
+            if not self.dataset.keep_consistent_seq_aug:
+                self.aug_per_local_sample[local_sample_idx] = (
+                    self._sample_augmentation(chosen_idx)
                 )
-            yield curr_batch
+            curr_batch.append(
+                dict(
+                    idx=chosen_idx,
+                    aug_config=self.aug_per_local_sample[local_sample_idx],
+                )
+            )
+        return curr_batch
+
+    def __iter__(self):
+        if self.finite_epoch:
+            for _ in range(len(self)):
+                yield self._next_batch()
+        else:
+            while True:
+                yield self._next_batch()
 
     def __len__(self):
         return max(1, self.size // max(1, self.global_batch_size))

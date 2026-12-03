@@ -145,7 +145,7 @@ class NuScenesSparse4DAdaptor(object):
 class PackSparseSenseInputs(object):
     """MMEngine input packing transform (also registered under legacy alias `Collect`)."""
 
-    DEFAULT_META_KEYS = ("token", "sample_idx", "timestamp", "T_global", "T_global_inv")
+    DEFAULT_META_KEYS = ("token", "scene_token", "sample_idx", "timestamp", "T_global", "T_global_inv")
 
     def __init__(self, keys, meta_keys=()):
         self.keys = list(keys)

@@ -27,6 +27,21 @@ class LoadMultiViewImageFromFiles(object):
         self.to_float32 = to_float32
         self.color_type = color_type
         self.undistort = undistort
+        self._undistort_map_cache = {}
+
+    def _fast_undistort(self, im: np.ndarray, K: np.ndarray, dist: np.ndarray) -> np.ndarray:
+        h, w = im.shape[:2]
+        cache_key = (w, h, K.tobytes(), dist.tobytes())
+        maps = self._undistort_map_cache.get(cache_key)
+        if maps is None:
+            if len(self._undistort_map_cache) >= 64:
+                self._undistort_map_cache.clear()
+            map1, map2 = cv2.initUndistortRectifyMap(
+                K, dist, None, K, (w, h), cv2.CV_16SC2
+            )
+            maps = (map1, map2)
+            self._undistort_map_cache[cache_key] = maps
+        return cv2.remap(im, maps[0], maps[1], interpolation=cv2.INTER_LINEAR)
 
     def __call__(self, results):
         filename = results["img_filename"]
@@ -45,7 +60,7 @@ class LoadMultiViewImageFromFiles(object):
                 dist = np.asarray(cam_dist[idx], dtype=np.float64)
                 if np.any(np.abs(dist) > 1e-6):
                     K = np.asarray(cam_intr[idx][:3, :3], dtype=np.float64)
-                    im = cv2.undistort(im, K, dist)
+                    im = self._fast_undistort(im, K, dist)
             if self.to_float32:
                 im = im.astype(np.float32)
             imgs.append(im)

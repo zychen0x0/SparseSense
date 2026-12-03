@@ -134,7 +134,10 @@ class InstanceQueue(nn.Module):
         else:
             instance_id = det_output['instance_id']
             prev_instance_id = self.prev_instance_id
-            match = instance_id[..., None] == prev_instance_id[:, None]
+            valid_id = (instance_id >= 0).unsqueeze(-1) & (prev_instance_id >= 0).unsqueeze(1)
+            match = (instance_id[..., None] == prev_instance_id[:, None]) & valid_id
+            if mask is not None:
+                match = match & mask[:, None, None].bool()
             if self.tracking_threshold > 0:
                 temp_mask = self.prev_confidence > self.tracking_threshold
                 match = match * temp_mask.unsqueeze(1)

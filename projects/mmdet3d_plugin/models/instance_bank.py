@@ -94,7 +94,28 @@ class InstanceBank(nn.Module):
             history_time = self.metas["timestamp"]
             time_interval = metas["timestamp"] - history_time
             time_interval = time_interval.to(dtype=instance_feature.dtype)
-            self.mask = torch.abs(time_interval) <= self.max_time_interval
+            self.mask = (torch.abs(time_interval) <= self.max_time_interval) & (
+                time_interval != 0
+            )
+            cur_img_metas = metas.get("img_metas")
+            prev_img_metas = self.metas.get("img_metas")
+            if (
+                cur_img_metas is not None
+                and prev_img_metas is not None
+                and len(cur_img_metas) == batch_size
+                and len(prev_img_metas) == batch_size
+            ):
+                same_scene = [
+                    (
+                        c_m.get("scene_token") == p_m.get("scene_token")
+                        if (c_m.get("scene_token") is not None and p_m.get("scene_token") is not None)
+                        else True
+                    )
+                    for c_m, p_m in zip(cur_img_metas, prev_img_metas)
+                ]
+                self.mask = self.mask & torch.tensor(
+                    same_scene, device=self.mask.device, dtype=torch.bool
+                )
 
             if self.anchor_handler is not None:
                 T_temp2cur = self.cached_anchor.new_tensor(

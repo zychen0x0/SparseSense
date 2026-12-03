@@ -40,14 +40,18 @@ class SequenceDistributedSampler(_DistributedSampler):
             infos = self.dataset.data_infos
             timestamps = [x["timestamp"] / 1e6 for x in infos]
             vehicle_idx = [
-                x["lidar_path"].split("/")[-1][:4] if "lidar_path" in x else None
+                x.get("scene_token")
+                if x.get("scene_token") is not None
+                else (x["lidar_path"].split("/")[-1][:4] if "lidar_path" in x else None)
                 for x in infos
             ]
         else:
             base_infos = self.dataset.datasets[0].data_infos
             timestamps = [x["timestamp"] / 1e6 for x in base_infos] * len(self.dataset.datasets)
             vehicle_idx = [
-                x["lidar_path"].split("/")[-1][:4] if "lidar_path" in x else None
+                x.get("scene_token")
+                if x.get("scene_token") is not None
+                else (x["lidar_path"].split("/")[-1][:4] if "lidar_path" in x else None)
                 for x in base_infos
             ] * len(self.dataset.datasets)
 

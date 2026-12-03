@@ -558,6 +558,95 @@ class TestSparseSenseAV2True3D(unittest.TestCase):
             self.assertEqual(item0["gt_map_pts"].shape[-2:], (20, 3))
             self.assertGreater(len(item0["points"]), 1000)
 
+    def test_05_temporal_samplers_scene_guard_and_fast_undistort(self):
+        import cv2
+        from projects.mmdet3d_plugin.datasets.pipelines.loading import LoadMultiViewImageFromFiles
+        from projects.mmdet3d_plugin.datasets.samplers.group_in_batch_sampler import GroupInBatchSampler
+        from projects.mmdet3d_plugin.models.instance_bank import InstanceBank
+        from projects.mmdet3d_plugin.models.motion.instance_queue import InstanceQueue
+
+        # 1. Verify GroupInBatchSampler finite_epoch stops cleanly and preserves streaming order across epochs
+        class _DummySeqDataset:
+            keep_consistent_seq_aug = True
+            def __init__(self):
+                self.flag = np.array([0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3], dtype=np.int64)
+                self.data_infos = [{"cams": {}} for _ in range(len(self.flag))]
+            def __len__(self):
+                return len(self.flag)
+            def get_augmentation(self, info=None):
+                return {"per_cam_configs": [], "info_passed": info is not None}
+
+        dummy_ds = _DummySeqDataset()
+        bs_sampler = GroupInBatchSampler(dataset=dummy_ds, batch_size=2, world_size=1, rank=0, seed=7)
+        ep1 = list(iter(bs_sampler))
+        self.assertEqual(len(ep1), 6)
+        self.assertTrue(ep1[0][0]["aug_config"]["info_passed"])
+        # Slot 0 in step 0, 1, 2 must come from contiguous indices of the same group
+        self.assertEqual(ep1[1][0]["idx"] - ep1[0][0]["idx"], 1)
+        self.assertEqual(ep1[2][0]["idx"] - ep1[1][0]["idx"], 1)
+
+        # 2. Verify InstanceBank & InstanceQueue block scene-boundary leakage & -1 ID collisions
+        bank = InstanceBank(
+            num_anchor=6,
+            embed_dims=8,
+            anchor=np.zeros((6, 11), dtype=np.float32),
+            num_temp_instances=3,
+            default_time_interval=0.2,
+        )
+        m1 = {
+            "timestamp": torch.tensor([100.0, 100.0], dtype=torch.float64),
+            "img_metas": [
+                {"scene_token": "scene_A", "T_global": np.eye(4), "T_global_inv": np.eye(4)},
+                {"scene_token": "scene_B", "T_global": np.eye(4), "T_global_inv": np.eye(4)},
+            ],
+        }
+        feat1, anc1, _, _, dt1 = bank.get(2, metas=m1)
+        self.assertTrue(torch.allclose(dt1, torch.tensor([0.2, 0.2])))
+        bank.cache(feat1, anc1, torch.zeros((2, 6, 3)), metas=m1)
+
+        # Slot 0 advances +0.2s in scene_A; Slot 1 switches to scene_C even though timestamp diff is +0.2s!
+        m2 = {
+            "timestamp": torch.tensor([100.2, 100.2], dtype=torch.float64),
+            "img_metas": [
+                {"scene_token": "scene_A", "T_global": np.eye(4), "T_global_inv": np.eye(4)},
+                {"scene_token": "scene_C", "T_global": np.eye(4), "T_global_inv": np.eye(4)},
+            ],
+        }
+        _, _, _, _, _ = bank.get(2, metas=m2)
+        self.assertEqual(bank.mask.tolist(), [True, False])
+
+        iq = InstanceQueue(embed_dims=8, queue_length=3, tracking_threshold=0.0, use_planning=False)
+        det1 = {
+            "instance_feature": torch.ones((2, 4, 8)),
+            "prediction": [torch.zeros((2, 4, 11))],
+            "classification": [torch.zeros((2, 4, 3))],
+            "instance_id": torch.tensor([[10, 11, -1, -1], [20, 21, -1, -1]]),
+        }
+        iq.get(det1, [torch.zeros((2, 8, 4, 4))], m1, 2, torch.tensor([True, True]), None)
+        iq.cache_motion(det1["instance_feature"], det1, m1)
+        det2 = {
+            "instance_feature": torch.ones((2, 4, 8)) * 2.0,
+            "prediction": [torch.zeros((2, 4, 11))],
+            "classification": [torch.zeros((2, 4, 3))],
+            "instance_id": torch.tensor([[10, -1, -1, 12], [20, -1, -1, 22]]),
+        }
+        iq.get(det2, [torch.zeros((2, 8, 4, 4))], m2, 2, bank.mask, None)
+        # Slot 0: query 0 (id=10) has period=2, untracked -1 queries have period=1 (NOT summed!)
+        # Slot 1 (mask=False, new scene_C): even id=20 must reset to period=1!
+        self.assertEqual(iq.period[0].tolist(), [2, 1, 1, 1])
+        self.assertEqual(iq.period[1].tolist(), [1, 1, 1, 1])
+
+        # 3. Verify cached remap undistortion matches cv2.undistort closely
+        loader = LoadMultiViewImageFromFiles(to_float32=False, undistort=True)
+        rng = np.random.default_rng(42)
+        fake_img = rng.integers(0, 255, size=(240, 320, 3), dtype=np.uint8)
+        K = np.array([[280.0, 0.0, 160.0], [0.0, 280.0, 120.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        dist = np.array([-0.12, 0.04, 0.001, -0.001], dtype=np.float64)
+        ref_u = cv2.undistort(fake_img, K, dist)
+        fast_u = loader._fast_undistort(fake_img, K, dist)
+        self.assertEqual(len(loader._undistort_map_cache), 1)
+        self.assertLess(np.abs(ref_u.astype(np.float32) - fast_u.astype(np.float32)).mean(), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -27,7 +27,8 @@ num_cams = 7
 coords_dim = 3
 num_sample = 20
 roi_size = (30, 60, 12)  # [-15m, +15m] X, [-30m, +30m] Y, [-6m, +6m] Z
-point_cloud_range = [-30.0, -60.0, -6.0, 30.0, 60.0, 6.0]
+point_cloud_range = [-56.0, -60.0, -6.0, 56.0, 60.0, 6.0]  # Full 360° 55m det + 60m map coverage (448x480 pillars)
+ground_height = -0.34  # Empirical median road elevation in AV2 ego-base frame across 67,046 frames
 
 embed_dims = 256
 num_groups = 8
@@ -100,7 +101,7 @@ model = dict(
         embed_dims=embed_dims,
         with_cp=False,
         use_ground_prior=True,
-        ground_height=0.0,
+        ground_height=ground_height,
     ),
     head=dict(
         type="SparseSenseHead",
@@ -131,6 +132,7 @@ model = dict(
                 anchor=anno_root + "kmeans/kmeans_av2_det_900.npy",
                 anchor_handler=dict(type="SparseBox3DKeyPointsGenerator"),
                 num_temp_instances=600,
+                default_time_interval=0.2,
                 confidence_decay=0.6,
                 feat_grad=False,
             ),
@@ -184,7 +186,7 @@ model = dict(
                 point_cloud_range=point_cloud_range,
                 fusion_mode="gated",
                 use_ground_prior=False,
-                ground_height=0.0,
+                ground_height=ground_height,
                 modality_drop_prob=0.1,
                 attn_drop=0.15,
                 use_deformable_func=use_deformable_func,
@@ -253,6 +255,7 @@ model = dict(
                     coords_dim=coords_dim,
                 ),
                 num_temp_instances=35,
+                default_time_interval=0.2,
                 confidence_decay=0.6,
                 feat_grad=True,
             ),
@@ -303,7 +306,7 @@ model = dict(
                 point_cloud_range=point_cloud_range,
                 fusion_mode="gated",
                 use_ground_prior=True,
-                ground_height=0.0,
+                ground_height=ground_height,
                 modality_drop_prob=0.1,
                 attn_drop=0.15,
                 use_deformable_func=use_deformable_func,
@@ -316,7 +319,7 @@ model = dict(
                     coords_dim=coords_dim,
                     num_learnable_pts=3,
                     fix_height=(0.0, 0.35, -0.35),
-                    ground_height=0.0,
+                    ground_height=ground_height,
                 ),
             ),
             refine_layer=dict(
@@ -446,7 +449,7 @@ train_pipeline = [
             "gt_agent_fut_trajs",
             "gt_agent_fut_masks",
         ],
-        meta_keys=["T_global", "T_global_inv", "timestamp", "instance_id"],
+        meta_keys=["T_global", "T_global_inv", "timestamp", "instance_id", "scene_token", "token", "sample_idx"],
     ),
 ]
 
@@ -476,7 +479,7 @@ test_pipeline = [
             "image_wh",
             "focal",
         ],
-        meta_keys=["T_global", "T_global_inv", "timestamp"],
+        meta_keys=["T_global", "T_global_inv", "timestamp", "scene_token", "token", "sample_idx"],
     ),
 ]
 
@@ -484,11 +487,8 @@ train_dataloader = dict(
     batch_size=batch_size_per_gpu,
     num_workers=8,
     persistent_workers=True,
-    sampler=dict(
-        type="SequenceDistributedSampler",
-        sequences_split_num=2,
-        shuffle=True,
-    ),
+    sampler=dict(type="DefaultSampler", shuffle=False),
+    batch_sampler=dict(type="GroupInBatchSampler"),
     collate_fn=dict(type="sparsesense_collate"),
     dataset=dict(
         type="AV23DDataset",
@@ -501,19 +501,20 @@ train_dataloader = dict(
         data_aug_conf=data_aug_conf,
         sequences_split_num=2,
         with_seq_flag=True,
+        keep_consistent_seq_aug=True,
         test_mode=False,
     ),
 )
 
 val_dataloader = dict(
-    batch_size=batch_size_per_gpu,
+    batch_size=1,
     num_workers=8,
     persistent_workers=True,
     drop_last=False,
     sampler=dict(
         type="SequenceDistributedSampler",
-        sequences_split_num=1,
         shuffle=False,
+        round_up=True,
     ),
     collate_fn=dict(type="sparsesense_collate"),
     dataset=dict(

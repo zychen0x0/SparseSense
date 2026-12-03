@@ -353,7 +353,13 @@ class AV2SparseSenseMetric(BaseMetric):
 
     def compute_metrics(self, results: list) -> Dict[str, float]:
         paired = []
+        seen_keys = set()
         for rec in results:
+            dedup_key = rec.get("token") if rec.get("token") is not None else rec.get("sample_idx")
+            if dedup_key is not None:
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
             info = self._get_gt_info(rec)
             if info is not None:
                 paired.append((rec, info))
