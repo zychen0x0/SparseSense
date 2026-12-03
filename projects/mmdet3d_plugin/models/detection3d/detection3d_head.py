@@ -534,6 +534,12 @@ class Sparse4DHead(BaseModule):
             end_dim=1
         )[dn_valid_mask][..., : len(self.reg_weights)]
         dn_pos_mask = dn_cls_target >= 0
+        num_cls = model_outs["dn_classification"][0].shape[-1]
+        dn_cls_target = torch.where(
+            dn_cls_target < 0,
+            dn_cls_target.new_full(dn_cls_target.shape, num_cls),
+            dn_cls_target,
+        )
         dn_reg_target = dn_reg_target[dn_pos_mask]
         reg_weights = dn_reg_target.new_tensor(self.reg_weights)[None].tile(
             dn_reg_target.shape[0], 1

@@ -260,7 +260,14 @@ class TestSparseSenseAV2True3D(unittest.TestCase):
                         refine_yaw=True,
                         with_quality_estimation=True,
                     ),
-                    sampler=dict(type="SparseBox3DTarget"),
+                    sampler=dict(
+                        type="SparseBox3DTarget",
+                        num_dn_groups=2,
+                        num_temp_dn_groups=1,
+                        dn_noise_scale=[2.0] * 3 + [0.5] * 7,
+                        max_dn_gt=8,
+                        add_neg_dn=True,
+                    ),
                     loss_cls=dict(type="mmdet.FocalLoss", use_sigmoid=True, loss_weight=2.0),
                     loss_reg=dict(
                         type="SparseBox3DLoss",

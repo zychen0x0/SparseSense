@@ -341,7 +341,9 @@ class SparseBox3DTarget(BaseTargetWithDenoising):
         temp_dn_id = self.dn_metas["dn_id_target"]
 
         # bs, num_temp_dn_groups, num_temp_dn, num_dn
-        match = temp_dn_id[..., None] == dn_id[:, :num_temp_dn_groups, None]
+        match = (temp_dn_id[..., None] == dn_id[:, :num_temp_dn_groups, None]) & (
+            temp_dn_id[..., None] >= 0
+        )
         temp_reg_target = (
             match[..., None] * dn_reg_target[:, :num_temp_dn_groups, None]
         ).sum(dim=3)
