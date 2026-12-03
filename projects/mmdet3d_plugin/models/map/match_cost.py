@@ -54,11 +54,12 @@ class MapQueriesCost(object):
         self._cls_uses_instance_data = len(params) >= 1 and params[0] == "pred_instances"
 
     def _compute_cls_cost(self, scores: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        safe_scores = scores.float().clamp(-15.0, 15.0)
         if self._cls_uses_instance_data:
-            pred_inst = InstanceData(scores=scores)
+            pred_inst = InstanceData(scores=safe_scores)
             gt_inst = InstanceData(labels=labels)
             return self.cls_cost(pred_inst, gt_inst)
-        return self.cls_cost(scores, labels)
+        return self.cls_cost(safe_scores, labels)
 
     def __call__(self, preds: dict, gts: dict, ignore_cls_cost: bool):
         cls_cost = self._compute_cls_cost(preds["scores"], gts["labels"])

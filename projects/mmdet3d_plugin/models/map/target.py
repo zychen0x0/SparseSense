@@ -109,5 +109,6 @@ class HungarianLinesAssigner(BaseAssigner):
             cost = self.cost(preds, gts, ignore_cls_cost)
 
         cost = cost.detach().cpu().numpy()
+        cost = np.nan_to_num(cost, nan=1e8, posinf=1e8, neginf=-1e8)
         matched_row_inds, matched_col_inds = linear_sum_assignment(cost)
         return matched_row_inds, matched_col_inds, gt_permute_idx

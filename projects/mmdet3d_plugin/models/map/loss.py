@@ -107,10 +107,11 @@ class SparseLineLoss(nn.Module):
 
         d_pred = pred_pts[:, 1:, :] - pred_pts[:, :-1, :]
         d_tgt = tgt_pts[:, 1:, :] - tgt_pts[:, :-1, :]
-        len_tgt = torch.linalg.norm(d_tgt, dim=-1)
-        len_pred = torch.linalg.norm(d_pred, dim=-1)
-        u_pred = d_pred / len_pred.unsqueeze(-1).clamp(min=self.dir_eps)
-        u_tgt = d_tgt / len_tgt.unsqueeze(-1).clamp(min=self.dir_eps)
+        eps_sq = max(self.dir_eps * self.dir_eps, 1e-10)
+        len_tgt = torch.sqrt((d_tgt * d_tgt).sum(dim=-1) + eps_sq)
+        len_pred = torch.sqrt((d_pred * d_pred).sum(dim=-1) + eps_sq)
+        u_pred = d_pred / len_pred.unsqueeze(-1)
+        u_tgt = d_tgt / len_tgt.unsqueeze(-1)
 
         if self.dir_loss_weight > 0:
             seg_valid = w_pts[:, 1:] & w_pts[:, :-1] & (len_tgt > 1e-4)
