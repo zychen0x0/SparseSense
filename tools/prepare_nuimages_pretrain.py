@@ -27,13 +27,19 @@ def prepare_nuimages_r50_fpn(out_path: str = "ckpt/nuimages_htc_r50_fpn.pth") ->
     downloaded = False
     for url in NUIM_URLS:
         try:
-            print(f"[nuImages Pretrain] Downloading {url} ...")
-            urllib.request.urlretrieve(url, raw_tmp)
+            print(f"[nuImages Pretrain] Downloading {url} ...", flush=True)
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=25) as resp, open(raw_tmp, "wb") as fout:
+                while True:
+                    chunk = resp.read(4 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    fout.write(chunk)
             if os.path.getsize(raw_tmp) > 100 * 1024 * 1024:
                 downloaded = True
                 break
         except Exception as exc:
-            print(f"[nuImages Pretrain] Warning: failed from {url}: {exc}")
+            print(f"[nuImages Pretrain] Warning: failed from {url}: {exc}", flush=True)
 
     if not downloaded:
         raise RuntimeError("Failed to download nuImages ResNet50-FPN checkpoint from OpenMMLab CDN.")
