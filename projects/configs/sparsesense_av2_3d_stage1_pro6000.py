@@ -41,22 +41,14 @@ num_levels = len(strides)
 num_depth_layers = 3
 drop_out = 0.1
 
-import os as _os
-
 input_shape = (640, 480)  # (W, H) unified across portrait `ring_front_center` & 6 surround cameras
 batch_size_per_gpu = 16   # Single 98GB RTX PRO 6000 (~68 GiB VRAM at BS=16, matching 8x2 Global BS=16!)
 num_epochs = 6            # Standard AV2 5Hz/10Hz perception & mapping schedule (MapTRv2 / MapQR / MV2DFusion)
 
 data_root = "/root/autodl-tmp/data/av2/"
 anno_root = "data/infos/av2/"
-
-_nuim_ckpt = "ckpt/nuimages_htc_r50_fpn.pth"
-_imnet_ckpt = "ckpt/resnet50-19c8e357.pth"
-if not _os.path.isfile(_nuim_ckpt) and _os.path.isfile("/root/autodl-tmp/SparseSense/" + _nuim_ckpt):
-    _nuim_ckpt = "/root/autodl-tmp/SparseSense/" + _nuim_ckpt
-if not _os.path.isfile(_imnet_ckpt) and _os.path.isfile("/root/autodl-tmp/SparseSense/" + _imnet_ckpt):
-    _imnet_ckpt = "/root/autodl-tmp/SparseSense/" + _imnet_ckpt
-_has_nuim = _os.path.isfile(_nuim_ckpt)
+nuim_pretrain_ckpt = "ckpt/nuimages_htc_r50_fpn.pth"
+imnet_pretrain_ckpt = "ckpt/resnet50-19c8e357.pth"
 
 # Gentle log-power long-tail positive box regression boost across AV2 10 classes
 # [reg_veh, large_veh, bus, truck, trailer, ped, bicyclist, motorcyclist, cone, bollard]
@@ -91,10 +83,10 @@ model = dict(
         with_cp=False,
         out_indices=(0, 1, 2, 3),
         norm_cfg=dict(type="BN", requires_grad=True),
-        init_cfg=(
-            dict(type="Pretrained", checkpoint=_nuim_ckpt, prefix="img_backbone.")
-            if _has_nuim
-            else (dict(type="Pretrained", checkpoint=_imnet_ckpt) if _os.path.isfile(_imnet_ckpt) else None)
+        init_cfg=dict(
+            type="Pretrained",
+            checkpoint=nuim_pretrain_ckpt,
+            prefix="img_backbone.",
         ),
     ),
     img_neck=dict(
@@ -105,7 +97,11 @@ model = dict(
         add_extra_convs="on_output",
         relu_before_extra_convs=True,
         in_channels=[256, 512, 1024, 2048],
-        init_cfg=dict(type="Pretrained", checkpoint=_nuim_ckpt, prefix="img_neck.") if _has_nuim else None,
+        init_cfg=dict(
+            type="Pretrained",
+            checkpoint=nuim_pretrain_ckpt,
+            prefix="img_neck.",
+        ),
     ),
     depth_branch=dict(
         type="DenseDepthNet",

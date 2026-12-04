@@ -1,6 +1,7 @@
 """Train SparseSense / SparseDrive with the MMEngine Runner."""
 
 import argparse
+import glob
 import os
 import os.path as osp
 import cv2
@@ -70,6 +71,9 @@ def main():
 
     if args.load_from is not None:
         cfg.load_from = args.load_from
+    elif isinstance(cfg.get("load_from"), str) and "*" in cfg.load_from:
+        cands = sorted(glob.glob(cfg.load_from))
+        cfg.load_from = cands[-1] if cands else osp.join(osp.dirname(cfg.load_from), "epoch_6.pth")
 
     if args.resume_from is not None:
         cfg.resume = True

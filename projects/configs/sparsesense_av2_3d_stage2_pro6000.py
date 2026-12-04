@@ -116,10 +116,5 @@ param_scheduler = [
         eta_min=3e-6,
     ),
 ]
-import glob as _glob
-import os as _os
-
 train_cfg = dict(type="EpochBasedTrainLoop", max_epochs=num_epochs, val_interval=1)
-_s1_dir = "work_dirs/sparsesense_av2_3d_stage1_pro6000"
-_best_cands = sorted(_glob.glob(_os.path.join(_s1_dir, "best_av2_mAP_3D*.pth")))
-load_from = _best_cands[-1] if _best_cands else _os.path.join(_s1_dir, "epoch_6.pth")
+load_from = "work_dirs/sparsesense_av2_3d_stage1_pro6000/best_av2_mAP_3D*.pth"

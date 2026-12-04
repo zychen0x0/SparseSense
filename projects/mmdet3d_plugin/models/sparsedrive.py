@@ -1,4 +1,5 @@
 import copy
+import os
 from inspect import signature
 import torch
 from mmengine.model import BaseModel
@@ -50,6 +51,7 @@ class SparseDrive(BaseModel):
         super().__init__(data_preprocessor=data_preprocessor, init_cfg=init_cfg)
 
         img_backbone_cfg = copy.deepcopy(img_backbone)
+        img_neck_cfg = copy.deepcopy(img_neck)
         if isinstance(img_backbone_cfg, dict):
             legacy_ckpt = img_backbone_cfg.pop("pretrained", None)
             ckpt = pretrained if pretrained is not None else legacy_ckpt
@@ -57,8 +59,21 @@ class SparseDrive(BaseModel):
                 img_backbone_cfg["init_cfg"] = dict(
                     type="Pretrained", checkpoint=ckpt
                 )
+            icfg = img_backbone_cfg.get("init_cfg")
+            if isinstance(icfg, dict) and icfg.get("checkpoint"):
+                cp = icfg["checkpoint"]
+                if not os.path.isfile(cp):
+                    fb = "ckpt/resnet50-19c8e357.pth"
+                    if os.path.isfile(fb):
+                        img_backbone_cfg["init_cfg"] = dict(type="Pretrained", checkpoint=fb)
+                    else:
+                        img_backbone_cfg["init_cfg"] = None
+        if isinstance(img_neck_cfg, dict):
+            nicfg = img_neck_cfg.get("init_cfg")
+            if isinstance(nicfg, dict) and nicfg.get("checkpoint") and not os.path.isfile(nicfg["checkpoint"]):
+                img_neck_cfg["init_cfg"] = None
         self.img_backbone = _build_model(img_backbone_cfg)
-        self.img_neck = _build_model(img_neck)
+        self.img_neck = _build_model(img_neck_cfg)
 
         self.use_lidar = bool(use_lidar or pts_backbone is not None)
         self.pts_backbone = _build_model(pts_backbone)
