@@ -109,13 +109,20 @@ class PVInstancePriorEnhancer(BaseModule):
         fg_logits = self.fg_head(pv_feat_level0.reshape(bs * n_cam, c, hf, wf)).reshape(
             bs, n_cam, 1, hf, wf
         )
-        scores_flat = fg_logits.sigmoid().reshape(bs, n_cam * hf * wf)
+        fg_probs = fg_logits.sigmoid()
+        # Soft 3x3 local-peak NMS prevents a single nearby large vehicle from hogging all Top-K tokens
+        local_max = F.max_pool2d(fg_probs.reshape(bs * n_cam, 1, hf, wf), kernel_size=3, stride=1, padding=1).reshape(
+            bs, n_cam, 1, hf, wf
+        )
+        peak_scores = torch.where(fg_probs >= local_max - 1e-6, fg_probs, fg_probs * 0.25)
+        scores_flat = peak_scores.reshape(bs, n_cam * hf * wf)
         feats_flat = pv_feat_level0.permute(0, 1, 3, 4, 2).reshape(bs, n_cam * hf * wf, c)
 
         k = min(self.topk_tokens, scores_flat.shape[1])
-        top_scores, top_idx = torch.topk(scores_flat, k=k, dim=1)
+        _, top_idx = torch.topk(scores_flat, k=k, dim=1)
+        raw_scores_sel = torch.gather(fg_probs.reshape(bs, n_cam * hf * wf), dim=1, index=top_idx)
         idx_exp = top_idx.unsqueeze(-1).expand(bs, k, c)
-        kv_tokens = torch.gather(feats_flat, dim=1, index=idx_exp) * top_scores.unsqueeze(-1)
+        kv_tokens = torch.gather(feats_flat, dim=1, index=idx_exp) * raw_scores_sel.unsqueeze(-1)
 
         cam_idx = top_idx // (hf * wf)
         rem = top_idx % (hf * wf)
