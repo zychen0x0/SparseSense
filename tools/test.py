@@ -3,7 +3,20 @@
 import argparse
 import os
 import os.path as osp
+import resource
+import cv2
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+cv2.setNumThreads(0)
+try:
+    _soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(65535, _hard), _hard))
+except Exception:
+    pass
+
 import torch
+torch.multiprocessing.set_sharing_strategy("file_system")
 import mmengine
 from mmengine.config import Config, DictAction
 from mmengine.runner import Runner

@@ -74,9 +74,10 @@ S1_RC=${PIPESTATUS[0]}
 
 if [ "$S1_RC" -eq 0 ]; then
     log_msg ">>> Phase 2 COMPLETED SUCCESSFULLY (Stage 1 6 Epochs exit=0)!"
-    log_msg ">>> Auto-shutting down instance in 2 minutes to stop GPU billing..."
+    log_msg ">>> Auto-shutting down AutoDL container in 30 seconds to stop GPU billing..."
     sync
-    /sbin/shutdown -h +2 || shutdown -h +2 || true
+    sleep 30
+    /usr/bin/shutdown || /sbin/shutdown -h now || shutdown || true
 else
     log_msg "[ERROR] Stage 1 exited with code $S1_RC."
     exit "$S1_RC"

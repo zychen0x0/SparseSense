@@ -10,9 +10,21 @@ Example:
 import argparse
 import json
 import os
+import resource
 import time
+import cv2
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+cv2.setNumThreads(0)
+try:
+    _soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(65535, _hard), _hard))
+except Exception:
+    pass
 
 import torch
+torch.multiprocessing.set_sharing_strategy("file_system")
 from mmengine.config import Config
 from mmengine.registry import init_default_scope
 from mmengine.runner import Runner
