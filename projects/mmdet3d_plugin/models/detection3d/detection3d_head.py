@@ -45,12 +45,14 @@ class Sparse4DHead(BaseModule):
         dn_loss_weight: float = 5.0,
         decouple_attn: bool = True,
         compile_decoder_mlp: bool = False,
+        cls_pos_boost: Optional[List[float]] = None,
         init_cfg: dict = None,
         **kwargs,
     ):
         super(Sparse4DHead, self).__init__(init_cfg)
         self.compile_decoder_mlp = bool(compile_decoder_mlp)
         self._compiled_ready = False
+        self.cls_pos_boost = list(cls_pos_boost) if cls_pos_boost is not None else None
         self.num_decoder = num_decoder
         self.num_single_frame_decoder = num_single_frame_decoder
         self.gt_cls_key = gt_cls_key
@@ -468,7 +470,13 @@ class Sparse4DHead(BaseModule):
 
             cls = cls.flatten(end_dim=1)
             cls_target = cls_target.flatten(end_dim=1)
-            cls_loss = self.loss_cls(cls, cls_target, avg_factor=num_pos)
+            cls_w = None
+            if self.cls_pos_boost is not None and len(cls_target) > 0:
+                boost_lut = cls.new_tensor(self.cls_pos_boost)
+                pos_c = (cls_target >= 0) & (cls_target < len(boost_lut))
+                cls_w = torch.ones(cls_target.shape, dtype=cls.dtype, device=cls.device)
+                cls_w[pos_c] = boost_lut[cls_target[pos_c]]
+            cls_loss = self.loss_cls(cls, cls_target, weight=cls_w, avg_factor=num_pos)
 
             mask = mask.reshape(-1)
             reg_weights = reg_weights * reg.new_tensor(self.reg_weights)
@@ -526,9 +534,16 @@ class Sparse4DHead(BaseModule):
                     num_dn_pos,
                 ) = self.prepare_for_dn_loss(model_outs, prefix="temp_")
 
+            dn_cls_w = None
+            if self.cls_pos_boost is not None and len(dn_cls_target) > 0:
+                boost_lut = cls.new_tensor(self.cls_pos_boost)
+                dn_pos_c = (dn_cls_target >= 0) & (dn_cls_target < len(boost_lut))
+                dn_cls_w = torch.ones(dn_cls_target.shape, dtype=cls.dtype, device=cls.device)
+                dn_cls_w[dn_pos_c] = boost_lut[dn_cls_target[dn_pos_c]]
             cls_loss = self.loss_cls(
                 cls.flatten(end_dim=1)[dn_valid_mask],
                 dn_cls_target,
+                weight=dn_cls_w,
                 avg_factor=num_dn_pos,
             )
             reg_loss = self.loss_reg(
@@ -540,6 +555,7 @@ class Sparse4DHead(BaseModule):
                 weight=reg_weights,
                 prefix=f"{self.task_prefix}_",
                 suffix=f"_dn_{decoder_idx}",
+                cls_target=dn_cls_target[dn_pos_mask],
             )
             output[f"{self.task_prefix}_loss_cls_dn_{decoder_idx}"] = cls_loss
             output.update(reg_loss)

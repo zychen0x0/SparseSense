@@ -69,6 +69,10 @@ class TestSparseSenseAV2True3D(unittest.TestCase):
             self.assertEqual(cfg.model.head.map_head.decoder.coords_dim, 3)
             self.assertEqual(len(cfg.model.head.map_head.reg_weights), 60)
             self.assertEqual(cfg.optim_wrapper.dtype, "bfloat16")
+            self.assertIsNone(
+                cfg.model.get("init_cfg"),
+                f"{cfg_name} must not set top-level model.init_cfg (would skip head.init_weights)!",
+            )
             # Regression guard: ResizeCropFlipImage MUST precede NormalizeMultiviewImage!
             for pipe_attr in ("train_pipeline", "test_pipeline"):
                 pipe = getattr(cfg, pipe_attr)
@@ -142,6 +146,7 @@ class TestSparseSenseAV2True3D(unittest.TestCase):
         q_pos = torch.randn(2, 12, 64)
         q_enh, fg_logits = prior(q_det, q_pos, pv_feat, data_mock)
         self.assertEqual(tuple(q_enh.shape), (2, 12, 64))
+        torch.testing.assert_close(q_enh, q_det)
         l_prior = prior.loss(fg_logits, data_mock)["loss_det_pv_prior"]
 
         pv_seg = PerspectiveViewMapAuxHead(in_channels=64, feat_channels=32, num_classes=3)
@@ -149,6 +154,7 @@ class TestSparseSenseAV2True3D(unittest.TestCase):
         l_pvseg = pv_seg.loss(pv_feat, data_mock)["loss_pv_map_seg"]
         (q_enh.sum() + l_prior + l_pvseg).backward()
         self.assertIsNotNone(pv_feat.grad)
+        self.assertIsNotNone(prior.prior_scale.grad)
 
         # 4. 3D-Grade & Layer-Separation AgentMapSpatialCrossAttention (`map_coords_dim=3`)
         am_attn = AgentMapSpatialCrossAttention(

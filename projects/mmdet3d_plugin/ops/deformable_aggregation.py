@@ -64,7 +64,7 @@ class DeformableAggregationFunction(Function):
             scale_start_index,
             sampling_location,
             weights,
-            grad_output.contiguous(),
+            grad_output.contiguous().float(),
             grad_mc_ms_feat,
             grad_sampling_location,
             grad_weights,

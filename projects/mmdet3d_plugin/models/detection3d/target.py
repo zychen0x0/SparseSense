@@ -91,14 +91,23 @@ class SparseBox3DTarget(BaseTargetWithDenoising):
             instance_reg_weights.append(weights)
         box_cost = self._box_cost(box_pred, box_target, instance_reg_weights)
 
+        # Launch all GPU cost matrices asynchronously first, then sync once per layer
+        gpu_costs = [
+            (cls_cost[i] + box_cost[i]).detach()
+            if (cls_cost[i] is not None and box_cost[i] is not None)
+            else None
+            for i in range(bs)
+        ]
+        cpu_costs = [c.cpu() if c is not None else None for c in gpu_costs]
+
         indices = []
         for i in range(bs):
-            if cls_cost[i] is not None and box_cost[i] is not None:
-                cost = (cls_cost[i] + box_cost[i]).detach().cpu().numpy()
+            if cpu_costs[i] is not None:
+                cost = cpu_costs[i].numpy()
                 cost = np.nan_to_num(cost, nan=1e8, posinf=1e8, neginf=-1e8)
                 assign = linear_sum_assignment(cost)
                 indices.append(
-                    [cls_pred.new_tensor(x, dtype=torch.int64) for x in assign]
+                    [torch.as_tensor(x, dtype=torch.int64, device=cls_pred.device) for x in assign]
                 )
             else:
                 indices.append([None, None])

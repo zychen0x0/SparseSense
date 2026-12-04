@@ -43,16 +43,33 @@ class SparsePoint3DTarget(BaseTargetWithDenoising):
         pts_targets,
     ):
         pts_targets = [x.flatten(2, 3) if len(x.shape) == 4 else x for x in pts_targets]
-        indices = []
+        # Launch all GPU cost computations across the batch before syncing to CPU
+        gpu_pairs = []
         for cls_pred, pts_pred, cls_target, pts_target in zip(
             cls_preds, pts_preds, cls_targets, pts_targets
         ):
+            if pts_target.size(0) == 0 or pts_pred.size(0) == 0:
+                gpu_pairs.append((None, None))
+                continue
             pts_pred_n = self.normalize_line(pts_pred)
             pts_target_n = self.normalize_line(pts_target)
             preds = dict(lines=pts_pred_n, scores=cls_pred)
             gts = dict(lines=pts_target_n, labels=cls_target)
-            indice = self.assigner.assign(preds, gts)
-            indices.append(indice)
+            if self.assigner.cost.reg_cost.permute:
+                c_mat, perm_idx = self.assigner.cost(preds, gts, False)
+            else:
+                c_mat, perm_idx = self.assigner.cost(preds, gts, False), None
+            gpu_pairs.append((c_mat.detach(), perm_idx))
+
+        cpu_costs = [c.cpu() if c is not None else None for c, _ in gpu_pairs]
+        indices = []
+        for c_cpu, (_, perm_idx) in zip(cpu_costs, gpu_pairs):
+            if c_cpu is None:
+                indices.append((None, None, None))
+            else:
+                cost_np = np.nan_to_num(c_cpu.numpy(), nan=1e8, posinf=1e8, neginf=-1e8)
+                r_ind, c_ind = linear_sum_assignment(cost_np)
+                indices.append((r_ind, c_ind, perm_idx))
 
         bs, num_pred, num_cls = cls_preds.shape
         output_cls_target = cls_preds.new_full([bs, num_pred], fill_value=num_cls, dtype=torch.long)

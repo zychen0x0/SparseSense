@@ -206,19 +206,18 @@ class CrossModalSparseAggregation(DeformableFeatureAggregation):
         self, feat_img: torch.Tensor, feat_pts: torch.Tensor
     ):
         if not self.training or self.modality_drop_prob <= 0.0:
-            return feat_img, feat_pts
+            return feat_img, feat_pts, None
         bs = feat_img.shape[0]
         device = feat_img.device
-        # Sample per-batch dropout choices: 0=keep both, 1=drop img, 2=drop pts
+        # Sample per-batch dropout choices: 0=keep both (no scale shift!), 1=drop img, 2=drop pts
         p = torch.rand(bs, device=device)
-        drop_img = (p < self.modality_drop_prob).to(feat_img.dtype)[:, None, None]
-        drop_pts = (
+        drop_img_mask = (p < self.modality_drop_prob)[:, None, None]
+        drop_pts_mask = (
             (p >= self.modality_drop_prob) & (p < 2.0 * self.modality_drop_prob)
-        ).to(feat_pts.dtype)[:, None, None]
-        scale = 1.0 / max(1.0 - self.modality_drop_prob, 1e-4)
-        feat_img = feat_img * (1.0 - drop_img) * scale
-        feat_pts = feat_pts * (1.0 - drop_pts) * scale
-        return feat_img, feat_pts
+        )[:, None, None]
+        feat_img = feat_img.masked_fill(drop_img_mask, 0.0)
+        feat_pts = feat_pts.masked_fill(drop_pts_mask, 0.0)
+        return feat_img, feat_pts, drop_img_mask
 
     def forward(
         self,
@@ -245,7 +244,7 @@ class CrossModalSparseAggregation(DeformableFeatureAggregation):
             if self.fusion_mode == "add":
                 features = feat_img + feat_pts
             else:
-                feat_img_m, feat_pts_m = self._apply_modality_dropout(
+                feat_img_m, feat_pts_m, drop_img_mask = self._apply_modality_dropout(
                     feat_img, feat_pts
                 )
                 gate_in = torch.cat(
@@ -256,7 +255,12 @@ class CrossModalSparseAggregation(DeformableFeatureAggregation):
                 fused_delta = self.fusion_proj(
                     torch.cat([g_img * feat_img_m, g_pts * feat_pts_m], dim=-1)
                 )
-                features = feat_img_m + self.fusion_scale.to(fused_delta.dtype) * fused_delta
+                scaled_fused = feat_img_m + self.fusion_scale.to(fused_delta.dtype) * fused_delta
+                if drop_img_mask is not None:
+                    # Full-strength LiDAR fallback when camera is dropped; zero scale shift otherwise
+                    features = torch.where(drop_img_mask, fused_delta, scaled_fused)
+                else:
+                    features = scaled_fused
 
         output = self.proj_drop(self.output_proj(features))
         if self.residual_mode == "add":

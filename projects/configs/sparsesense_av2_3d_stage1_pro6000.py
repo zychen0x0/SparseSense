@@ -52,6 +52,10 @@ anno_root = "data/infos/av2/"
 
 _nuim_ckpt = "ckpt/nuimages_htc_r50_fpn.pth"
 _imnet_ckpt = "ckpt/resnet50-19c8e357.pth"
+if not _os.path.isfile(_nuim_ckpt) and _os.path.isfile("/root/autodl-tmp/SparseSense/" + _nuim_ckpt):
+    _nuim_ckpt = "/root/autodl-tmp/SparseSense/" + _nuim_ckpt
+if not _os.path.isfile(_imnet_ckpt) and _os.path.isfile("/root/autodl-tmp/SparseSense/" + _imnet_ckpt):
+    _imnet_ckpt = "/root/autodl-tmp/SparseSense/" + _imnet_ckpt
 _has_nuim = _os.path.isfile(_nuim_ckpt)
 
 # Gentle log-power long-tail positive box regression boost across AV2 10 classes
@@ -73,7 +77,6 @@ task_config = dict(
 # ================== Model Definition ==================
 model = dict(
     type="SparseSense",
-    init_cfg=dict(type="Pretrained", checkpoint=_nuim_ckpt) if _has_nuim else None,
     data_preprocessor=dict(type="SparseSenseDataPreprocessor"),
     use_grid_mask=True,
     use_deformable_func=use_deformable_func,
@@ -89,7 +92,7 @@ model = dict(
         out_indices=(0, 1, 2, 3),
         norm_cfg=dict(type="BN", requires_grad=True),
         init_cfg=(
-            None
+            dict(type="Pretrained", checkpoint=_nuim_ckpt, prefix="img_backbone.")
             if _has_nuim
             else (dict(type="Pretrained", checkpoint=_imnet_ckpt) if _os.path.isfile(_imnet_ckpt) else None)
         ),
@@ -102,6 +105,7 @@ model = dict(
         add_extra_convs="on_output",
         relu_before_extra_convs=True,
         in_channels=[256, 512, 1024, 2048],
+        init_cfg=dict(type="Pretrained", checkpoint=_nuim_ckpt, prefix="img_neck.") if _has_nuim else None,
     ),
     depth_branch=dict(
         type="DenseDepthNet",
@@ -139,6 +143,7 @@ model = dict(
             cls_threshold_to_reg=0.05,
             decouple_attn=True,
             compile_decoder_mlp=True,
+            cls_pos_boost=cls_reg_boost,
             pv_prior_enhancer=dict(
                 type="PVInstancePriorEnhancer",
                 embed_dims=embed_dims,

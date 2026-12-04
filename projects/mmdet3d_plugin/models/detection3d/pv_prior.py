@@ -53,10 +53,13 @@ class PVInstancePriorEnhancer(BaseModule):
             nn.Sigmoid(),
         )
         self.norm = nn.LayerNorm(embed_dims)
+        # Zero-initialized Flamingo-style residual scale guarantees Step-0 equivalence with baseline
+        self.prior_scale = nn.Parameter(torch.zeros(1, 1, embed_dims))
 
     def init_weights(self):
         nn.init.constant_(self.fg_head[-1].bias, bias_init_with_prob(0.05))
-        xavier_init(self.gate_fc[0], distribution="uniform", bias=-1.5)
+        xavier_init(self.gate_fc[0], distribution="uniform", bias=0.0)
+        nn.init.zeros_(self.prior_scale)
 
     def _compute_ray_embeddings(
         self,
@@ -131,8 +134,10 @@ class PVInstancePriorEnhancer(BaseModule):
         q_in = instance_feature + anchor_embed
         kv_in = kv_tokens + ray_pos
         attn_out, _ = self.cross_attn(query=q_in, key=kv_in, value=kv_tokens)
-        gate = self.gate_fc(torch.cat([instance_feature, attn_out], dim=-1))
-        enhanced = self.norm(instance_feature + gate * attn_out)
+        attn_normed = self.norm(attn_out)
+        gate = self.gate_fc(torch.cat([q_in, attn_normed], dim=-1))
+        scale = self.prior_scale.to(dtype=attn_normed.dtype)
+        enhanced = instance_feature + scale * (gate * attn_normed)
         return enhanced, fg_logits
 
     def loss(self, fg_logits: torch.Tensor, data: dict) -> Dict[str, torch.Tensor]:

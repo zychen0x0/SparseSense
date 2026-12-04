@@ -159,6 +159,15 @@ class SparseDrive(BaseModel):
 
     def val_step(self, data):
         batch = self.data_preprocessor(data, False)
+        img_t = batch.get("img")
+        use_bf16 = (
+            isinstance(img_t, torch.Tensor)
+            and img_t.is_cuda
+            and torch.cuda.is_bf16_supported()
+        )
+        if use_bf16:
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                return self.forward(mode="predict", **batch)
         return self.forward(mode="predict", **batch)
 
     def test_step(self, data):
