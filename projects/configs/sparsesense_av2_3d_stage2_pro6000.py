@@ -116,5 +116,5 @@ param_scheduler = [
         eta_min=3e-6,
     ),
 ]
-train_cfg = dict(type="EpochBasedTrainLoop", max_epochs=num_epochs, val_interval=1)
+train_cfg = dict(type="EpochBasedTrainLoop", max_epochs=num_epochs, val_interval=2)
 load_from = "work_dirs/sparsesense_av2_3d_stage1_pro6000/best_av2_mAP_3D*.pth"
