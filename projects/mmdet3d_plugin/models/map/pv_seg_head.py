@@ -67,12 +67,13 @@ class PerspectiveViewMapAuxHead(BaseModule):
         bs, n_cam, n_cls, hf, wf = logits.shape
         device = logits.device
         targets = torch.zeros((bs, n_cam, n_cls, hf, wf), dtype=logits.dtype, device=device)
+        ignore = torch.zeros((bs, n_cam, n_cls, hf, wf), dtype=torch.bool, device=device)
         proj_mats = data.get("projection_mat")
         img_wh = data.get("image_wh")
         gt_map_pts_list = data.get("gt_map_pts")
         gt_map_labels_list = data.get("gt_map_labels")
         if proj_mats is None or img_wh is None or gt_map_pts_list is None or gt_map_labels_list is None:
-            return targets
+            return targets, ignore
 
         points_list = data.get("points")
         proj_f = proj_mats.to(device=device, dtype=torch.float32)
@@ -141,33 +142,51 @@ class PerspectiveViewMapAuxHead(BaseModule):
 
             cu_c = cu.clamp(0, wf - 1)
             cv_c = cv_p.clamp(0, hf - 1)
+            occluded = torch.zeros_like(keep)
             if zbuf_grid is not None:
                 c_grid = torch.arange(n_cam, device=device)[:, None, None].expand_as(cu_c)
                 zb_val = zbuf_grid[c_grid, cv_c, cu_c]
-                keep = keep & ((~torch.isfinite(zb_val)) | (cz <= zb_val + self.z_buffer_margin))
+                # Depth-adaptive tolerance absorbs LiDAR range noise & calibration error at long range
+                margin = torch.clamp(0.03 * cz, min=self.z_buffer_margin)
+                visible = (~torch.isfinite(zb_val)) | (cz <= zb_val + margin)
+                occluded = keep & ~visible
+                keep = keep & visible
 
+            canvas = torch.zeros((n_cam, n_cls, hf, wf), device=device, dtype=torch.float32)
             if keep.any():
-                canvas = torch.zeros((n_cam, n_cls, hf, wf), device=device, dtype=torch.float32)
                 ci, gi, pi = torch.where(keep)
                 canvas[ci, lbl_t[gi], cv_c[ci, gi, pi], cu_c[ci, gi, pi]] = 1.0
+            if occluded.any():
+                # Occluded map pixels are neither positive nor negative: excluded from the loss (ignore)
+                ign = torch.zeros((n_cam, n_cls, hf, wf), device=device, dtype=torch.float32)
+                oi, og, op = torch.where(occluded)
+                ign[oi, lbl_t[og], cv_c[oi, og, op], cu_c[oi, og, op]] = 1.0
+                if self.line_thickness >= 2:
+                    ign = F.max_pool2d(ign, kernel_size=3, stride=1, padding=1)
+                ignore[b] = ign.bool()
+            if keep.any():
                 if self.line_thickness >= 2:
                     canvas = F.max_pool2d(canvas, kernel_size=3, stride=1, padding=1)
                 targets[b] = canvas.to(dtype=logits.dtype)
-        return targets
+        ignore = ignore & (targets < 0.5)
+        return targets, ignore
 
     def loss(self, pv_feat_level0: torch.Tensor, data: dict) -> Dict[str, torch.Tensor]:
         logits = self.forward(pv_feat_level0).float()
-        targets = self._rasterize_pv_targets(logits, data).float()
+        targets, ignore = self._rasterize_pv_targets(logits, data)
+        targets = targets.float()
+        valid_w = (~ignore).float()
 
-        # Sigmoid Focal Loss + Soft Dice Loss for thin road marking structures
+        # Sigmoid Focal Loss + Soft Dice Loss for thin road marking structures (occluded pixels ignored)
         probs = torch.sigmoid(logits)
         ce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
         p_t = probs * targets + (1.0 - probs) * (1.0 - targets)
         alpha_t = 0.25 * targets + 0.75 * (1.0 - targets)
-        focal = (alpha_t * ((1.0 - p_t) ** 2.0) * ce).mean()
+        focal = (alpha_t * ((1.0 - p_t) ** 2.0) * ce * valid_w).sum() / valid_w.sum().clamp(min=1.0)
 
-        inter = (probs * targets).sum(dim=(-2, -1))
-        denom = probs.sum(dim=(-2, -1)) + targets.sum(dim=(-2, -1)) + 1.0
+        probs_v = probs * valid_w
+        inter = (probs_v * targets).sum(dim=(-2, -1))
+        denom = probs_v.sum(dim=(-2, -1)) + targets.sum(dim=(-2, -1)) + 1.0
         has_fg = targets.sum(dim=(-2, -1)) > 0
         if has_fg.any():
             dice = (1.0 - (2.0 * inter[has_fg] + 1.0) / denom[has_fg]).mean()

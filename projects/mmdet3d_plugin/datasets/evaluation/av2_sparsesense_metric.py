@@ -45,6 +45,13 @@ def _chamfer_distance_3d(pred_pts: np.ndarray, gt_pts: np.ndarray) -> float:
     return 0.5 * float(dist_mat.min(axis=1).mean() + dist_mat.min(axis=0).mean())
 
 
+def _as_box_array(raw) -> np.ndarray:
+    arr = np.asarray(raw, dtype=np.float64)
+    if arr.ndim != 2:
+        arr = arr.reshape(0, 7) if arr.size == 0 else arr.reshape(1, -1)
+    return arr
+
+
 def _compute_ap_from_pr(recalls: np.ndarray, precisions: np.ndarray) -> float:
     mrec = np.concatenate(([0.0], recalls, [1.0]))
     mpre = np.concatenate(([0.0], precisions, [0.0]))
@@ -70,11 +77,14 @@ class AV2SparseSenseMetric(BaseMetric):
         classes: Sequence[str] = AV2_CLASSES,
         map_classes: Sequence[str] = AV2_MAP_CLASSES,
         work_dir: Optional[str] = None,
+        det_eval_range: Optional[Sequence[float]] = (55.0,) * 5 + (42.0,) * 3 + (35.0,) * 2,
         collect_device: str = "cpu",
         prefix: Optional[str] = None,
     ):
         super().__init__(collect_device=collect_device, prefix=prefix)
         self.work_dir = work_dir
+        # Per-class BEV radius (m) applied identically to GT and predictions (matches train-time CircleObjectRangeFilter)
+        self.det_eval_range = tuple(float(r) for r in det_eval_range) if det_eval_range is not None else None
         self.ann_file = ann_file
         self.with_det = with_det
         self.with_track = with_track
@@ -200,19 +210,26 @@ class AV2SparseSenseMetric(BaseMetric):
         metrics["mAP_3D"] = float(np.mean(cls_aps_all)) if cls_aps_all else 0.0
         return metrics
 
+    def _cls_range(self, cls_id: int) -> float:
+        if self.det_eval_range is None or cls_id >= len(self.det_eval_range):
+            return float("inf")
+        return self.det_eval_range[cls_id]
+
     def _eval_det_and_track(self, paired: List[Tuple[dict, dict]]) -> Dict[str, float]:
         metrics = {}
         cls_aps = []
         ate_errors = []
         for cls_id, cls_name in enumerate(self.classes):
+            r_max = self._cls_range(cls_id)
             gt_by_frame = []
             preds_flat = []
             total_gt = 0
             for f_i, (rec, info) in enumerate(paired):
                 names = np.asarray(info["gt_names"])
-                boxes = np.asarray(info["gt_boxes"], dtype=np.float64)
+                boxes = _as_box_array(info["gt_boxes"])
                 n_pts = np.asarray(info.get("num_lidar_pts", np.ones(len(boxes))))
-                m = (names == cls_name) & (n_pts > 0)
+                in_r = np.linalg.norm(boxes[:, :2], axis=-1) <= r_max
+                m = (names == cls_name) & (n_pts > 0) & in_r
                 gts_f = boxes[m, :3]
                 gt_by_frame.append(gts_f)
                 total_gt += len(gts_f)
@@ -220,6 +237,9 @@ class AV2SparseSenseMetric(BaseMetric):
                 p_mask = rec["labels_3d"] == cls_id
                 p_boxes = rec["boxes_3d"][p_mask]
                 p_scores = rec["scores_3d"][p_mask]
+                if len(p_boxes):
+                    p_in = np.linalg.norm(p_boxes[:, :2].astype(np.float64), axis=-1) <= r_max
+                    p_boxes, p_scores = p_boxes[p_in], p_scores[p_in]
                 for b_k in range(len(p_boxes)):
                     preds_flat.append((float(p_scores[b_k]), f_i, p_boxes[b_k, :3].astype(np.float64)))
 
@@ -268,13 +288,18 @@ class AV2SparseSenseMetric(BaseMetric):
                     last_gt_to_pred = {}
                     prev_scene = sc
                 names = np.asarray(info["gt_names"])
-                boxes = np.asarray(info["gt_boxes"], dtype=np.float64)
+                boxes = _as_box_array(info["gt_boxes"])
                 gt_ids = np.asarray(info.get("instance_inds", np.arange(len(boxes))), dtype=np.int64)
-                valid_m = np.array([n in self.cat2id for n in names], dtype=bool)
+                n_pts_t = np.asarray(info.get("num_lidar_pts", np.ones(len(boxes))))
+                g_r = np.array([self._cls_range(self.cat2id[n]) if n in self.cat2id else -1.0 for n in names])
+                valid_m = (g_r >= 0) & (np.linalg.norm(boxes[:, :2], axis=-1) <= g_r) & (n_pts_t > 0)
                 g_xyz = boxes[valid_m, :3]
                 g_id = gt_ids[valid_m]
 
-                keep_p = rec["scores_3d"] >= 0.25
+                p_lbl = rec["labels_3d"].astype(np.int64)
+                p_r = np.array([self._cls_range(int(c)) for c in p_lbl]) if len(p_lbl) else np.zeros(0)
+                p_dist = np.linalg.norm(rec["boxes_3d"][:, :2].astype(np.float64), axis=-1) if len(p_lbl) else np.zeros(0)
+                keep_p = (rec["scores_3d"] >= 0.25) & (p_dist <= p_r)
                 p_xyz = rec["boxes_3d"][keep_p, :3].astype(np.float64)
                 p_id = rec["instance_ids"][keep_p]
 
